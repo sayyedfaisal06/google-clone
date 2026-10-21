@@ -53,6 +53,14 @@ export interface HiddenChange {
   after: boolean;
 }
 
+/** A sheet's filter (one per sheet, as in Sheets). */
+export interface SheetFilter {
+  /** The filtered range; its first row holds the filter buttons. */
+  range: CellRange;
+  /** The values (as shown; '' for blank) each column hides, by column index. */
+  hidden: Readonly<Record<number, readonly string[]>>;
+}
+
 /** One undoable step. */
 export interface Edit {
   cells?: CellChange[];
@@ -65,6 +73,7 @@ export interface Edit {
   structure?: StructureChange;
   /** Frozen rows and columns, `[rows, columns]`. */
   frozen?: { before: [number, number]; after: [number, number] };
+  filter?: { before: SheetFilter | null; after: SheetFilter | null };
   /** Range to select when the step is undone or redone. */
   range?: CellRange;
 }
@@ -110,6 +119,9 @@ export class SheetModel {
   readonly #hidden: Record<Axis, Set<number>> = { rows: new Set(), columns: new Set() };
   #merges: CellRange[] = [];
   #conditionalFormats: ConditionalFormat[] = [];
+  #filter: SheetFilter | null = null;
+  /** Rows the filter hides (worked out from it and the cells). */
+  readonly #filtered = new Set<number>();
   readonly #listeners = new Set<() => void>();
   #rows: AxisSizes | null = null;
   #columns: AxisSizes | null = null;
@@ -137,6 +149,8 @@ export class SheetModel {
     for (const [row, height] of this.#autoHeights) copy.#autoHeights.set(row, height);
     copy.#merges = [...this.#merges];
     copy.#conditionalFormats = [...this.#conditionalFormats];
+    copy.#filter = this.#filter;
+    copy.#refilter();
     return copy;
   }
 
@@ -146,6 +160,7 @@ export class SheetModel {
       const overrides = new Map(this.#autoHeights);
       for (const [row, size] of this.#sizes.rows) overrides.set(row, size);
       for (const row of this.#hidden.rows) overrides.set(row, 0);
+      for (const row of this.#filtered) overrides.set(row, 0);
       this.#rows = new AxisSizes(this.rowCount, this.defaultRowHeight, overrides);
     }
     return this.#rows;
@@ -244,18 +259,29 @@ export class SheetModel {
     return this.#sizes[axis].get(index);
   }
 
+  /** Hidden by hand or by the filter. */
   isRowHidden(row: number): boolean {
-    return this.#hidden.rows.has(row);
+    return this.#hidden.rows.has(row) || this.#filtered.has(row);
+  }
+
+  get filter(): SheetFilter | null {
+    return this.#filter;
+  }
+
+  isRowFiltered(row: number): boolean {
+    return this.#filtered.has(row);
   }
 
   isColumnHidden(col: number): boolean {
     return this.#hidden.columns.has(col);
   }
 
+  /** Hidden by hand (not by the filter). */
   isHidden(axis: Axis, index: number): boolean {
     return this.#hidden[axis].has(index);
   }
 
+  /** Rows hidden by hand (not by the filter). */
   get hiddenRows(): ReadonlySet<number> {
     return this.#hidden.rows;
   }
@@ -404,6 +430,7 @@ export class SheetModel {
     }
     if (edit.merges) this.#merges = edit.merges[side];
     if (edit.frozen) [this.frozenRows, this.frozenColumns] = edit.frozen[side];
+    if (edit.filter) this.#filter = edit.filter[side];
     if (edit.conditionalFormats) this.#conditionalFormats = edit.conditionalFormats[side];
     if (edit.cells?.length) {
       this.workbook.engine.cellsChanged(
@@ -420,6 +447,35 @@ export class SheetModel {
       }
     }
     this.#fitRows(refit);
+    if (this.#filter || this.#filtered.size > 0) this.#refilter();
+  }
+
+  /** Works out which rows the filter hides: those showing a hidden value in a filtered column. */
+  #refilter() {
+    const filtered = new Set<number>();
+    const filter = this.#filter;
+    if (filter) {
+      const columns = Object.entries(filter.hidden).map(
+        ([col, values]) => [Number(col), new Set(values)] as const,
+      );
+      for (let row = filter.range.top + 1; row <= filter.range.bottom && columns.length; row++) {
+        for (const [col, values] of columns) {
+          if (values.has(this.getDisplay(row, col)?.text ?? '')) {
+            filtered.add(row);
+            break;
+          }
+        }
+      }
+    }
+    if (
+      filtered.size === this.#filtered.size &&
+      [...filtered].every((r) => this.#filtered.has(r))
+    ) {
+      return;
+    }
+    this.#filtered.clear();
+    for (const row of filtered) this.#filtered.add(row);
+    this.#rows = null;
   }
 
   /** Updates the fitted heights of `rows`. */

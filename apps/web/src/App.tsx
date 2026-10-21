@@ -2,6 +2,7 @@ import { useId, useSyncExternalStore } from 'react';
 
 import styles from './App.module.css';
 import { ConditionalFormatPanel } from './components/ConditionalFormatPanel.tsx';
+import { FindReplace } from './components/FindReplace.tsx';
 import { FormulaBar } from './components/FormulaBar.tsx';
 import { Grid } from './components/grid/Grid.tsx';
 import { useWorkbook } from './components/grid/workbook-context.ts';
@@ -12,7 +13,7 @@ function App() {
   const { workbook, controller } = useWorkbook();
   const sheets = useSyncExternalStore(workbook.subscribe, () => workbook.sheets);
   const activeSheet = useSyncExternalStore(workbook.subscribe, () => workbook.activeSheet);
-  const { panel } = useSyncExternalStore(controller.subscribe, controller.getState);
+  const { panel, finder } = useSyncExternalStore(controller.subscribe, controller.getState);
 
   return (
     <div className={styles.workbook}>
@@ -21,6 +22,7 @@ function App() {
         <div id={panelId} className={styles.sheet} role="tabpanel" aria-label={activeSheet.name}>
           {/* Each sheet's model keeps its data, sizes, history, scroll position and selection. */}
           <Grid key={activeSheet.id} model={activeSheet} controller={controller} />
+          {finder && <FindReplace mode={finder} />}
         </div>
         {panel === 'conditional-formatting' && (
           <ConditionalFormatPanel key={activeSheet.id} sheet={activeSheet} />

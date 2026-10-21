@@ -108,6 +108,8 @@ export interface PasteSource {
   cutRange?: CellRange;
   /** Only formats detected while parsing text; existing formats are kept where this is undefined. */
   formatsDetected?: boolean;
+  /** Paste only the formats, keeping the cells' contents (paste special). */
+  formatsOnly?: boolean;
 }
 
 /**
@@ -145,6 +147,10 @@ export function pasteEdit(model: SheetModel, selected: CellRange, source: PasteS
       const col = target.left + c;
       const sr = r % source.rows;
       const sc = c % source.cols;
+      if (source.formatsOnly) {
+        builder.setFormat(row, col, source.format(sr, sc));
+        continue;
+      }
       const input = source.input(sr, sc);
       const shifted =
         source.origin && !source.cutRange
@@ -483,10 +489,29 @@ export function structureEdits(
         : change.kind === 'delete'
           ? frozen - Math.max(0, Math.min(frozen, change.index + change.count) - change.index)
           : frozen;
+    // The filter's range follows, as do its columns' hidden values.
+    const filter = sheet.filter;
+    const filterRange = filter && mapRange(filter.range, axis, map);
+    const filterAfter =
+      filter && filterRange
+        ? {
+            range: filterRange,
+            hidden:
+              axis === 'rows'
+                ? filter.hidden
+                : Object.fromEntries(
+                    Object.entries(filter.hidden).flatMap(([col, values]) => {
+                      const to = map(Number(col));
+                      return to === null ? [] : [[to, values]];
+                    }),
+                  ),
+          }
+        : null;
     edits.unshift({
       sheet,
       edit: {
         structure: { ...change, cleared },
+        filter: filter ? { before: filter, after: filterAfter } : undefined,
         cells,
         merges: { before: [...sheet.merges], after: merges },
         conditionalFormats: { before: [...sheet.conditionalFormats], after: conditionalFormats },
@@ -574,4 +599,52 @@ export function moveCellsEdits(
     range: target,
   });
   return edit ? [{ sheet, edit }, ...edits] : edits;
+}
+
+/** Sheets' ascending order: numbers, then text (ignoring case), then booleans, then errors. */
+function sortRank(value: unknown): number {
+  if (typeof value === 'number') return 0;
+  if (typeof value === 'string') return 1;
+  if (typeof value === 'boolean') return 2;
+  return 3;
+}
+
+const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
+/**
+ * Sorts the rows of `range` by their values in column `col`, ascending or descending, with blank
+ * cells last either way (as in Sheets). Contents and formats move with their rows; relative
+ * references in moved formulas move with them. Refuses ranges with merged cells.
+ */
+export function sortEdit(
+  model: SheetModel,
+  range: CellRange,
+  col: number,
+  ascending: boolean,
+): Edit | null {
+  if (model.merges.some((merge) => intersects(merge, range))) return null;
+  const rows = Array.from({ length: range.bottom - range.top + 1 }, (_, i) => range.top + i);
+  const keyed = rows.map((row) => {
+    const value = model.getValue(row, col);
+    return { row, value, blank: value === null || value === '' };
+  });
+  keyed.sort((a, b) => {
+    if (a.blank || b.blank) return Number(a.blank) - Number(b.blank);
+    const order =
+      sortRank(a.value) - sortRank(b.value) ||
+      (typeof a.value === 'number' && typeof b.value === 'number'
+        ? a.value - b.value
+        : collator.compare(String(a.value), String(b.value)));
+    return ascending ? order : -order;
+  });
+  const builder = new EditBuilder(model);
+  keyed.forEach(({ row: source }, i) => {
+    const target = range.top + i;
+    if (source === target) return;
+    for (let c = range.left; c <= range.right; c++) {
+      builder.setInput(target, c, shiftInput(model.getInput(source, c), target - source, 0));
+      builder.setFormat(target, c, model.formatAt(source, c));
+    }
+  });
+  return builder.build({ range });
 }

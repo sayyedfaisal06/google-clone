@@ -15,6 +15,7 @@ import {
   mergeEdit,
   moveCellsEdits,
   pasteEdit,
+  sortEdit,
   structureEdits,
   styleEdit,
   unmergeEdit,
@@ -36,6 +37,9 @@ import {
   ROW_GROWTH,
 } from './constants.ts';
 import { ContextMenu } from './context-menu.ts';
+import { FilterMenu } from './filter-menu.ts';
+import { FormulaError } from './formula/values.ts';
+import type { Value } from './formula/values.ts';
 import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
 import { formatAddress } from './address.ts';
@@ -52,7 +56,7 @@ import type { TextReference } from './formula/editing.ts';
 import { editText, parseInput } from './input.ts';
 import { columnLabel } from './labels.ts';
 import { GridLayout } from './layout.ts';
-import type { Axis, CellInput, Edit, SheetModel } from './model.ts';
+import type { Axis, CellInput, Edit, SheetFilter, SheetModel } from './model.ts';
 import {
   clampCell,
   cycleWithin,
@@ -65,7 +69,7 @@ import {
 import type { Direction, NavContext } from './navigation.ts';
 import { SelectionOverlays } from './overlays.ts';
 import type { OverlayReference } from './overlays.ts';
-import { HIDDEN_MARKER, paintGrid } from './render.ts';
+import { FILTER_BUTTON, FILTER_BUTTON_INSET, HIDDEN_MARKER, paintGrid } from './render.ts';
 import {
   addRange,
   cellAddress,
@@ -139,6 +143,8 @@ interface Clip {
   range: CellRange;
   inputs: (CellInput | null)[][];
   formats: (CellFormat | undefined)[][];
+  /** The cells' values when copied, for pasting values only. */
+  values: Value[][];
   text: string;
   cut: boolean;
   /** Escape hides the dashed border but the clip can still be pasted (as in Sheets). */
@@ -207,6 +213,7 @@ export class GridView implements GridCommands {
   readonly #menu: ContextMenu;
   readonly #suggestions: FunctionSuggestions;
   readonly #conditional: ConditionalStyles;
+  readonly #filterMenu: FilterMenu;
   readonly #resizeObserver: ResizeObserver;
   readonly #listeners = new AbortController();
   readonly #unsubscribe: () => void;
@@ -232,6 +239,8 @@ export class GridView implements GridCommands {
   #suggestionsDismissed = false;
   /** The editor's text is being changed by the grid (pointing or a suggestion), not by typing. */
   #replacing = false;
+  /** Ctrl+Shift+V was pressed: the paste that follows is values only. */
+  #pasteValuesOnly = false;
   #dpr = 1;
   #width = 0;
   #height = 0;
@@ -267,6 +276,7 @@ export class GridView implements GridCommands {
     this.#mirror = new GridMirror(elements.mirror, elements.announcer);
     this.#menu = new ContextMenu(elements.container, () => this.focus());
     this.#conditional = new ConditionalStyles(model);
+    this.#filterMenu = new FilterMenu(elements.container, () => this.focus());
     this.#suggestions = new FunctionSuggestions(elements.container, elements.editor, (name) =>
       this.#acceptSuggestion(name),
     );
@@ -340,6 +350,7 @@ export class GridView implements GridCommands {
     this.#dprQuery?.removeEventListener('change', this.#onDprChange);
     this.#unsubscribe();
     this.#menu.close(false);
+    this.#filterMenu.close(false);
     this.#suggestions.destroy();
     this.#overlays.destroy();
     this.#controls.destroy();
@@ -359,6 +370,7 @@ export class GridView implements GridCommands {
       format: model.formatAt(active.row, active.col),
       merged: model.merges.some((merge) => intersects(merge, range)),
       canMerge: !isSingleCell(range) && !this.#crossesFreeze(range),
+      filtered: model.filter !== null,
       address: rangesEqual(range, this.#activeRange())
         ? cellAddress(active)
         : formatAddress(range, model.rowCount, model.columnCount),
@@ -534,6 +546,88 @@ export class GridView implements GridCommands {
     );
   }
 
+  /** Sorts the selected range's rows by the active cell's column. */
+  sortRange(ascending: boolean) {
+    const range = currentRange(this.#selection);
+    this.#apply(sortEdit(this.#model, range, this.#selection.active.col, ascending));
+  }
+
+  /** Sorts every row below the frozen ones, up to the last with data, by column `col`. */
+  sortSheet(col: number, ascending: boolean) {
+    const model = this.#model;
+    let bottom = -1;
+    for (const [row] of model.allCells()) bottom = Math.max(bottom, row);
+    if (bottom <= model.frozenRows) return;
+    const range = { top: model.frozenRows, bottom, left: 0, right: model.columnCount - 1 };
+    this.#apply(sortEdit(model, range, col, ascending));
+  }
+
+  /**
+   * Adds a filter to the selected range (or, for one cell, the data around it), whose first row
+   * gets the filter buttons; or removes the sheet's filter.
+   */
+  toggleFilter() {
+    const model = this.#model;
+    const before = model.filter;
+    if (before) {
+      this.#apply({ filter: { before, after: null } });
+      return;
+    }
+    const selected = currentRange(this.#selection);
+    const range = isSingleCell(selected)
+      ? dataRegion(this.#selection.active, this.#navContext())
+      : selected;
+    this.#apply({ filter: { before: null, after: { range, hidden: {} } } });
+  }
+
+  /** Whether `cell` is in the filter's header row (where the buttons are). */
+  #filterHeaderAt(cell: CellPosition): SheetFilter | null {
+    const filter = this.#model.filter;
+    if (!filter || cell.row !== filter.range.top) return null;
+    return cell.col >= filter.range.left && cell.col <= filter.range.right ? filter : null;
+  }
+
+  /** The column whose filter button is under a point, if any. */
+  #filterButtonAt(layout: GridLayout, point: Point): number | null {
+    const hit = layout.hitTest(point.x, point.y);
+    if (hit.area !== 'cell' || !this.#filterHeaderAt({ row: hit.row, col: hit.col })) return null;
+    const right = layout.colX(hit.col + 1) - FILTER_BUTTON_INSET - 1;
+    return point.x >= right - FILTER_BUTTON && point.x <= right ? hit.col : null;
+  }
+
+  /** Opens the filter menu of column `col`, under its button. */
+  #openFilterMenu(col: number) {
+    const model = this.#model;
+    const filter = model.filter;
+    if (!filter) return;
+    const layout = this.#layout();
+    const values = new Set<string>();
+    for (let row = filter.range.top + 1; row <= filter.range.bottom; row++) {
+      values.add(model.getDisplay(row, col)?.text ?? '');
+    }
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    const sorted = [...values].sort((a, b) =>
+      a === '' ? 1 : b === '' ? -1 : collator.compare(a, b),
+    );
+    const data = { ...filter.range, top: filter.range.top + 1 };
+    this.#filterMenu.open(layout.colX(col + 1) - 240, layout.rowY(filter.range.top + 1) + 2, {
+      label: `Filter column ${columnLabel(col)}`,
+      values: sorted,
+      hidden: new Set(filter.hidden[col] ?? []),
+      onSort: (ascending) => {
+        if (data.bottom >= data.top) this.#apply(sortEdit(model, data, col, ascending));
+      },
+      onApply: (hidden) => {
+        const current = model.filter;
+        if (!current) return;
+        const next = { ...current.hidden };
+        if (hidden.length > 0) next[col] = hidden;
+        else delete next[col];
+        this.#apply({ filter: { before: current, after: { ...current, hidden: next } } });
+      },
+    });
+  }
+
   /** Freezes the first `rows` rows and `columns` columns (undoably). */
   setFrozen(rows: number, columns: number) {
     const model = this.#model;
@@ -668,6 +762,12 @@ export class GridView implements GridCommands {
       theme: this.#theme,
       style: this.#style,
       fontFamily: this.#theme.fontFamily,
+      filter: model.filter
+        ? {
+            range: model.filter.range,
+            active: new Set(Object.keys(model.filter.hidden).map(Number)),
+          }
+        : null,
       headerFont: this.#headerFont,
       headerSelectedFont: this.#headerSelectedFont,
     });
@@ -966,6 +1066,11 @@ export class GridView implements GridCommands {
 
     const layout = this.#layout();
     if (this.#unhideAt(layout, point)) return;
+    const filterColumn = this.#filterButtonAt(layout, point);
+    if (filterColumn !== null) {
+      this.#openFilterMenu(filterColumn);
+      return;
+    }
     const resize = this.#resizeTarget(layout, point);
     if (resize) {
       const sizes = resize.axis === 'columns' ? layout.columns : layout.rows;
@@ -1259,15 +1364,16 @@ export class GridView implements GridCommands {
       (this.#freezeDragAt(layout, point) ??
         this.#lineDragAt(layout, point) ??
         this.#moveDragAt(layout, point));
-    this.#elements.scroller.style.cursor = this.#unhideBand(layout, point)
-      ? 'pointer'
-      : target
-        ? target.axis === 'columns'
-          ? 'col-resize'
-          : 'row-resize'
-        : grab
-          ? 'grab'
-          : '';
+    this.#elements.scroller.style.cursor =
+      this.#unhideBand(layout, point) || this.#filterButtonAt(layout, point) !== null
+        ? 'pointer'
+        : target
+          ? target.axis === 'columns'
+            ? 'col-resize'
+            : 'row-resize'
+          : grab
+            ? 'grab'
+            : '';
   }
 
   /**
@@ -1569,6 +1675,12 @@ export class GridView implements GridCommands {
       },
       { label: `Delete ${noun} ${span}`, action: () => this.deleteLines(axis) },
       { label: `Hide ${noun} ${span}`, action: () => this.hideLines(axis) },
+      ...(rows
+        ? []
+        : [
+            { label: 'Sort sheet A → Z', action: () => this.sortSheet(start, true) },
+            { label: 'Sort sheet Z → A', action: () => this.sortSheet(start, false) },
+          ]),
       {
         label: `Freeze up to ${rows ? 'row' : 'column'} ${label(end)}`,
         action: () => this.#freezeTo(axis, end + 1),
@@ -1601,7 +1713,27 @@ export class GridView implements GridCommands {
     const colCount = range.right - range.left + 1;
     const rows = rowCount === 1 ? '1 row' : `${rowCount} rows`;
     const cols = colCount === 1 ? '1 column' : `${colCount} columns`;
+    const { active } = this.#selection;
+    const sorts =
+      rowCount > 1
+        ? [
+            {
+              label: `Sort range by column ${columnLabel(active.col)}, A → Z`,
+              action: () => this.sortRange(true),
+            },
+            {
+              label: `Sort range by column ${columnLabel(active.col)}, Z → A`,
+              action: () => this.sortRange(false),
+            },
+          ]
+        : [];
+    const pastes = [
+      { label: 'Paste values only', action: () => void this.#pasteValuesFromMenu() },
+      ...(this.#clip ? [{ label: 'Paste format only', action: () => this.#pasteFormats() }] : []),
+    ];
     this.#menu.open(x, y, 'Cell actions', [
+      ...pastes,
+      ...sorts,
       { label: `Insert ${rows} above`, action: () => this.insertLines('rows', false) },
       { label: `Insert ${rows} below`, action: () => this.insertLines('rows', true) },
       { label: `Insert ${cols} left`, action: () => this.insertLines('columns', false) },
@@ -1722,6 +1854,32 @@ export class GridView implements GridCommands {
       const axis: Axis = this.#isWholeLines(range, 'columns') ? 'columns' : 'rows';
       if (code === 'Equal') this.insertLines(axis, false);
       else this.deleteLines(axis);
+      return;
+    }
+    // Paste special: values only (Ctrl+Shift+V: the browser's plain-text paste follows) and
+    // formats only (Ctrl+Alt+V).
+    if (shortcut && code === 'KeyV' && (shiftKey || altKey)) {
+      if (altKey) {
+        event.preventDefault();
+        this.#pasteFormats();
+      } else this.#pasteValuesOnly = true;
+      return;
+    }
+    // Toggle the filter (Ctrl+Shift+L), and open a filter button's menu (Alt+Down).
+    if (shortcut && shiftKey && code === 'KeyL') {
+      event.preventDefault();
+      this.toggleFilter();
+      return;
+    }
+    if (altKey && key === 'ArrowDown' && this.#filterHeaderAt(this.#selection.active)) {
+      event.preventDefault();
+      this.#openFilterMenu(this.#selection.active.col);
+      return;
+    }
+    // Find (Ctrl+F) and find and replace (Ctrl+H; Cmd+Shift+H on a Mac), as in Sheets.
+    if (shortcut && !altKey && (code === 'KeyF' || code === 'KeyH')) {
+      event.preventDefault();
+      this.#controller?.openFinder(code === 'KeyF' && !shiftKey ? 'find' : 'replace');
       return;
     }
     if (shortcut && !altKey) {
@@ -2298,53 +2456,72 @@ export class GridView implements GridCommands {
     const texts: string[][] = [];
     const inputs: (CellInput | null)[][] = [];
     const formats: (CellFormat | undefined)[][] = [];
+    const values: Value[][] = [];
     for (let row = range.top; row <= range.bottom; row++) {
       const rowTexts: string[] = [];
       const rowInputs: (CellInput | null)[] = [];
       const rowFormats: (CellFormat | undefined)[] = [];
+      const rowValues: Value[] = [];
       for (let col = range.left; col <= range.right; col++) {
         rowTexts.push(model.getDisplay(row, col)?.text ?? '');
         rowInputs.push(model.getInput(row, col));
         rowFormats.push(model.formatAt(row, col));
+        rowValues.push(model.getValue(row, col));
       }
       texts.push(rowTexts);
       inputs.push(rowInputs);
       formats.push(rowFormats);
+      values.push(rowValues);
     }
     const text = toTsv(texts, IS_WINDOWS ? '\r\n' : '\n');
     event.clipboardData.setData('text/plain', text);
     event.clipboardData.setData('text/html', toHtml(texts));
-    this.#clip = { range, inputs, formats, text, cut, visible: true };
+    this.#clip = { range, inputs, formats, values, text, cut, visible: true };
     this.#scheduleRender();
   }
 
   #onPaste = (event: ClipboardEvent) => {
     if (this.#editor.mode !== 'idle' || !event.clipboardData) return;
     event.preventDefault();
-    const text = event.clipboardData.getData('text/plain');
+    const valuesOnly = this.#pasteValuesOnly;
+    this.#pasteValuesOnly = false;
+    const data = event.clipboardData;
+    this.#paste(data.getData('text/plain'), () => data.getData('text/html'), valuesOnly);
+  };
+
+  /**
+   * Pastes clipboard text at the selection: our own copy with its formulas (shifted, unless cut)
+   * and formats, or parsed text. With `valuesOnly`, just values: no formulas, formats kept.
+   */
+  #paste(text: string, html: () => string, valuesOnly: boolean) {
     const clip = this.#clip;
     let source: PasteSource;
     if (clip && normalizeNewlines(text) === normalizeNewlines(clip.text)) {
-      // Our own copy: keep formulas (shifted, unless cut) and formats.
-      source = {
-        rows: clip.inputs.length,
-        cols: clip.inputs[0].length,
-        input: (r, c) => clip.inputs[r][c],
-        format: (r, c) => clip.formats[r][c],
-        origin: { row: clip.range.top, col: clip.range.left },
-        cutRange: clip.cut ? clip.range : undefined,
-      };
+      source = valuesOnly
+        ? {
+            rows: clip.values.length,
+            cols: clip.values[0].length,
+            input: (r, c) => valueInput(clip.values[r][c]),
+            format: () => undefined,
+            formatsDetected: true,
+          }
+        : {
+            rows: clip.inputs.length,
+            cols: clip.inputs[0].length,
+            input: (r, c) => clip.inputs[r][c],
+            format: (r, c) => clip.formats[r][c],
+            origin: { row: clip.range.top, col: clip.range.left },
+            cutRange: clip.cut ? clip.range : undefined,
+          };
     } else {
-      const rows = text
-        ? parseTsv(text)
-        : (parseHtmlTable(event.clipboardData.getData('text/html')) ?? []);
+      const rows = text ? parseTsv(text) : (parseHtmlTable(html()) ?? []);
       if (rows.length === 0) return;
       const parsed = rows.map((row) => row.map((cell) => parseInput(cell)));
       source = {
         rows: parsed.length,
         cols: Math.max(...parsed.map((row) => row.length)),
         input: (r, c) => parsed[r][c]?.value ?? null,
-        format: (r, c) => parsed[r][c]?.format,
+        format: (r, c) => (valuesOnly ? undefined : parsed[r][c]?.format),
         formatsDetected: true,
       };
     }
@@ -2354,7 +2531,39 @@ export class GridView implements GridCommands {
     this.#apply(edit);
     if (clip?.cut && source.cutRange) this.#clip = null;
     this.#selectRange(target);
-  };
+  }
+
+  /** Paste special, values only, from the cell menu (reads the clipboard, which may ask first). */
+  async #pasteValuesFromMenu() {
+    let text = this.#clip?.text ?? '';
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      // Not allowed: fall back to our own last copy.
+    }
+    this.#paste(text, () => '', true);
+  }
+
+  /** Paste special, formats only: our own last copy's formats (as Sheets uses its own clipboard). */
+  #pasteFormats() {
+    const clip = this.#clip;
+    if (!clip) return;
+    const { edit, target } = pasteEdit(this.#model, currentRange(this.#selection), {
+      rows: clip.formats.length,
+      cols: clip.formats[0].length,
+      input: () => null,
+      format: (r, c) => clip.formats[r][c],
+      formatsOnly: true,
+    });
+    this.#model.ensureSize(target.bottom + 1, target.right + 1);
+    this.#apply(edit);
+    this.#selectRange(target);
+  }
+}
+
+/** A copied value as pasted with "values only": errors as their text. */
+function valueInput(value: Value): CellInput | null {
+  return value instanceof FormulaError ? value.code : value;
 }
 
 /** Boundary of the row/column at `pointer`: its far edge, or its near edge if visible (the previous one). */
@@ -2405,6 +2614,7 @@ function readTheme(element: HTMLElement): GridTheme {
     headerFullBackground: read('--grid-header-full-bg'),
     headerFullText: read('--grid-header-full-text'),
     freezeLine: read('--grid-freeze-line'),
+    accent: read('--grid-selection'),
     fontFamily: read('--grid-font'),
   };
 }

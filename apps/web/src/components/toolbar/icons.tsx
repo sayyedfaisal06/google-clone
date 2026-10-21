@@ -58,6 +58,14 @@ export function ClearFormattingIcon() {
   );
 }
 
+export function FilterIcon() {
+  return (
+    <Icon>
+      <path d="M4 5h16l-6 7v6l-4 2v-8z" />
+    </Icon>
+  );
+}
+
 export function ConditionalFormattingIcon() {
   return (
     <Icon>

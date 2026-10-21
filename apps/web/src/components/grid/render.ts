@@ -29,6 +29,9 @@ const GRIDLINE = 1;
 const FREEZE_LINE = 2;
 /** Size of the triangles marking hidden rows in the row headers. */
 export const HIDDEN_MARKER = 5;
+/** Size of a filter button, and its gap from the cell's right edge (CSS px). */
+export const FILTER_BUTTON = 16;
+export const FILTER_BUTTON_INSET = 3;
 
 export interface PaintInput {
   ctx: CanvasRenderingContext2D;
@@ -50,6 +53,8 @@ export interface PaintInput {
   theme: GridTheme;
   /** Font family of cells without one of their own. */
   fontFamily: string;
+  /** The filter: buttons go in its first row; `active` columns are filtered. */
+  filter: { range: CellRange; active: ReadonlySet<number> } | null;
   headerFont: string;
   headerSelectedFont: string;
 }
@@ -203,6 +208,58 @@ function paintCells(input: PaintInput, pane: Pane) {
 
     paintBorders(input, pane);
     paintText(ctx, dpr, runs);
+    paintFilterButtons(input, pane);
+  }
+  ctx.restore();
+}
+
+/** Buttons in the filter's header row; a filtered column's is filled with the accent colour. */
+function paintFilterButtons(input: PaintInput, pane: Pane) {
+  const { ctx, dpr, layout, theme, filter } = input;
+  if (!filter) return;
+  const row = filter.range.top;
+  if (row < pane.rowStart || row >= pane.rowEnd) return;
+  const top = layout.paneY(row, pane.scrolledY);
+  const height = layout.paneY(row + 1, pane.scrolledY) - top;
+  const size = Math.min(FILTER_BUTTON, height - 4);
+  if (size <= 4) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const first = Math.max(pane.colStart, filter.range.left);
+  const last = Math.min(pane.colEnd - 1, filter.range.right);
+  for (let col = first; col <= last; col++) {
+    const left = layout.paneX(col, pane.scrolledX);
+    const right = layout.paneX(col + 1, pane.scrolledX);
+    if (right - left < size + FILTER_BUTTON_INSET * 2) continue;
+    const x = right - GRIDLINE - FILTER_BUTTON_INSET - size;
+    const y = top + (height - GRIDLINE - size) / 2;
+    const active = filter.active.has(col);
+    ctx.fillStyle = active ? theme.accent : theme.background;
+    ctx.strokeStyle = active ? theme.accent : theme.headerLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(x + 0.5, y + 0.5, size - 1, size - 1, 3);
+    ctx.fill();
+    ctx.stroke();
+    // A funnel when filtered, a down arrow otherwise.
+    ctx.fillStyle = active ? theme.background : theme.headerText;
+    ctx.beginPath();
+    const cx = x + size / 2;
+    const cy = y + size / 2;
+    if (active) {
+      ctx.moveTo(cx - 4, cy - 3);
+      ctx.lineTo(cx + 4, cy - 3);
+      ctx.lineTo(cx + 1, cy + 1);
+      ctx.lineTo(cx + 1, cy + 4);
+      ctx.lineTo(cx - 1, cy + 4);
+      ctx.lineTo(cx - 1, cy + 1);
+    } else {
+      ctx.moveTo(cx - 3.5, cy - 1.5);
+      ctx.lineTo(cx + 3.5, cy - 1.5);
+      ctx.lineTo(cx, cy + 2);
+    }
+    ctx.closePath();
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -663,7 +720,8 @@ function paintHeaderSegment(input: PaintInput, axis: Axis, segment: HeaderSegmen
   const otherCount = columns ? layout.rows.count : layout.columns.count;
   const edge = (i: number) =>
     columns ? layout.paneX(i, segment.scrolled) : layout.paneY(i, segment.scrolled);
-  const isHidden = (i: number) => hidden.has(i);
+  // Hidden by hand or (rows) by the filter: either way the line has no size.
+  const isHidden = (i: number) => hidden.has(i) || edge(i + 1) === edge(i);
   const clipStart = px(segment.from);
   const clipEnd = px(segment.from + segment.size);
 

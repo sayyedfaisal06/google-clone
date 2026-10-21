@@ -14,5 +14,7 @@ export interface GridTheme {
   headerFullBackground: string;
   headerFullText: string;
   freezeLine: string;
+  /** Selection colour, also used for filter buttons of filtered columns. */
+  accent: string;
   fontFamily: string;
 }

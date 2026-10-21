@@ -21,6 +21,7 @@ import {
   ClearFormattingIcon,
   ConditionalFormattingIcon,
   FillColorIcon,
+  FilterIcon,
   MergeIcon,
   TextColorIcon,
   VerticalAlignIcon,
@@ -459,6 +460,18 @@ export function Toolbar({ className }: ToolbarProps) {
         {...control()}
       >
         <ClearFormattingIcon />
+      </button>
+      <button
+        type="button"
+        className={styles.button}
+        aria-label={state.filtered ? 'Remove filter' : 'Create a filter'}
+        title={state.filtered ? 'Remove filter' : 'Create a filter'}
+        aria-pressed={state.filtered}
+        disabled={disabled}
+        onClick={() => controller.toggleFilter()}
+        {...control()}
+      >
+        <FilterIcon />
       </button>
       <button
         type="button"

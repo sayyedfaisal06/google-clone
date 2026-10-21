@@ -1,11 +1,13 @@
 import { addressRange, parseAddress } from './address.ts';
 import type { BorderTarget } from './commands.ts';
 import type { ConditionalFormat } from './conditional.ts';
+import { findMatches, replaceInCell } from './find.ts';
+import type { FindMatch, FindOptions } from './find.ts';
 import type { Border, CellFormat, FormatType } from './format.ts';
 import type { SheetModel } from './model.ts';
 import type { Direction } from './navigation.ts';
 import type { CellRange } from './selection.ts';
-import type { Workbook } from './workbook.ts';
+import type { Step, Workbook } from './workbook.ts';
 
 /** Side panels that can be open next to the grid. */
 export type Panel = 'conditional-formatting';
@@ -20,6 +22,8 @@ export interface ToolbarState {
   merged: boolean;
   /** The current range can be merged (more than one cell, not across frozen rows/columns). */
   canMerge: boolean;
+  /** The sheet has a filter. */
+  filtered: boolean;
   /** The name box: the active cell or current range, e.g. `B2` or `B2:D5`. */
   address: string;
   /** The formula bar: what the active cell holds as typed (its formula, not its value). */
@@ -28,6 +32,8 @@ export interface ToolbarState {
   editing: boolean;
   /** The side panel that is open, if any. */
   panel: Panel | null;
+  /** The find box (Ctrl+F) or find-and-replace dialog (Ctrl+H), if open. */
+  finder: 'find' | 'replace' | null;
 }
 
 /** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
@@ -35,7 +41,7 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 
 /** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
-  toolbarState(): Omit<ToolbarState, 'active' | 'panel'>;
+  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder'>;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
   /** Sets format properties on the selection; `undefined` values reset them. */
@@ -43,6 +49,7 @@ export interface GridCommands {
   setBorders(target: BorderTarget, border: Border | undefined): void;
   clearFormatting(): void;
   setConditionalFormats(formats: ConditionalFormat[]): void;
+  toggleFilter(): void;
   toggleMerge(): void;
   /** Selects a range (growing the sheet if needed) and scrolls it into view. */
   select(range: CellRange): void;
@@ -59,10 +66,12 @@ const INACTIVE: ToolbarState = {
   format: undefined,
   merged: false,
   canMerge: false,
+  filtered: false,
   address: '',
   content: '',
   editing: false,
   panel: null,
+  finder: null,
 };
 
 /**
@@ -74,6 +83,7 @@ export class GridController {
   #grid: GridCommands | null = null;
   #state: ToolbarState = INACTIVE;
   #panel: Panel | null = null;
+  #finder: ToolbarState['finder'] = null;
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
   readonly #listeners = new Set<() => void>();
@@ -99,9 +109,10 @@ export class GridController {
 
   /** Re-reads the grid's state; listeners are notified only if it changed. */
   refresh() {
+    const shared = { panel: this.#panel, finder: this.#finder };
     const next: ToolbarState = this.#grid
-      ? { active: true, ...this.#grid.toolbarState(), panel: this.#panel }
-      : { ...INACTIVE, panel: this.#panel };
+      ? { active: true, ...this.#grid.toolbarState(), ...shared }
+      : { ...INACTIVE, ...shared };
     if (JSON.stringify(next) === JSON.stringify(this.#state)) return;
     this.#state = next;
     for (const listener of this.#listeners) listener();
@@ -150,6 +161,11 @@ export class GridController {
     this.#grid?.focus();
   }
 
+  toggleFilter() {
+    this.#grid?.toggleFilter();
+    this.#grid?.focus();
+  }
+
   openPanel(panel: Panel) {
     this.#panel = panel;
     this.refresh();
@@ -159,6 +175,46 @@ export class GridController {
     this.#panel = null;
     this.refresh();
     this.#grid?.focus();
+  }
+
+  openFinder(mode: 'find' | 'replace') {
+    this.#finder = mode;
+    this.refresh();
+  }
+
+  closeFinder() {
+    this.#finder = null;
+    this.refresh();
+    this.#grid?.focus();
+  }
+
+  findMatches(query: string, options: FindOptions): FindMatch[] {
+    return findMatches(this.#workbook, query, options);
+  }
+
+  /** Selects a found cell, showing its sheet if it's another one. */
+  revealMatch(match: FindMatch) {
+    const range = { top: match.row, bottom: match.row, left: match.col, right: match.col };
+    if (match.sheet === this.#workbook.activeSheet) this.#grid?.select(range);
+    else this.showSheet(match.sheet, range, false);
+  }
+
+  /** Replaces the query in the given cells as one undoable step; returns how many changed. */
+  replace(matches: FindMatch[], query: string, replacement: string, options: FindOptions): number {
+    const edits: Step['edits'] = [];
+    let count = 0;
+    for (const sheet of new Set(matches.map((m) => m.sheet))) {
+      const cells = [];
+      for (const { row, col } of matches.filter((m) => m.sheet === sheet)) {
+        const after = replaceInCell(sheet, row, col, query, replacement, options);
+        if (after === undefined) continue;
+        cells.push({ row, col, before: sheet.getInput(row, col), after });
+      }
+      count += cells.length;
+      if (cells.length > 0) edits.push({ sheet, edit: { cells } });
+    }
+    this.#workbook.apply(edits);
+    return count;
   }
 
   /** Replaces the shown sheet's conditional formatting rules. */
@@ -187,8 +243,11 @@ export class GridController {
     return true;
   }
 
-  /** Shows another sheet, with `range` selected and scrolled into view if given. */
-  showSheet(sheet: SheetModel, range?: CellRange) {
+  /**
+   * Shows another sheet, with `range` selected and scrolled into view if given; its grid takes
+   * focus unless `focus` is false (finding keeps typing in the find box).
+   */
+  showSheet(sheet: SheetModel, range?: CellRange, focus = true) {
     if (range) {
       const corner = { row: range.top, col: range.left };
       sheet.viewState = {
@@ -199,7 +258,7 @@ export class GridController {
         reveal: true,
       };
     }
-    this.#focusOnAttach = true;
+    this.#focusOnAttach = focus;
     this.#workbook.setActiveSheet(sheet.id);
   }
 
