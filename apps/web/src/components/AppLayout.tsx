@@ -3,6 +3,7 @@ import { useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 
 import styles from './AppLayout.module.css';
+import { MenuBar } from './MenuBar.tsx';
 import { Toolbar } from './Toolbar.tsx';
 
 interface AppLayoutProps {
@@ -55,6 +56,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             <SidebarIcon />
           </button>
         )}
+        <MenuBar />
       </header>
       <Toolbar className={styles.toolbar} />
       <main className={styles.main}>{children}</main>

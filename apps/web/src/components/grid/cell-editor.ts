@@ -22,6 +22,8 @@ export class CellEditor {
   readonly element: HTMLElement;
   mode: EditMode = 'idle';
   cell: CellPosition | null = null;
+  /** The grid's zoom: the editor is laid out unzoomed and scaled, like the canvas. */
+  zoom = 1;
 
   constructor(element: HTMLElement) {
     this.element = element;
@@ -122,8 +124,10 @@ export class CellEditor {
   /** Positions the editor over a cell; it grows with its text up to `maxWidth` × `maxHeight`. */
   place(x: number, y: number, width: number, height: number, maxWidth: number, maxHeight: number) {
     Object.assign(this.element.style, {
-      left: `${x}px`,
-      top: `${y}px`,
+      left: `${x * this.zoom}px`,
+      top: `${y * this.zoom}px`,
+      transform: this.zoom === 1 ? '' : `scale(${this.zoom})`,
+      transformOrigin: '0 0',
       minWidth: `${width}px`,
       minHeight: `${height}px`,
       maxWidth: `${Math.max(width, maxWidth)}px`,
@@ -138,7 +142,8 @@ export class CellEditor {
   fit(snap: (width: number) => number) {
     const { style } = this.element;
     style.removeProperty('width');
-    style.width = `${snap(Math.ceil(this.element.getBoundingClientRect().width))}px`;
+    const width = this.element.getBoundingClientRect().width / this.zoom;
+    style.width = `${snap(Math.ceil(width))}px`;
   }
 
   end() {

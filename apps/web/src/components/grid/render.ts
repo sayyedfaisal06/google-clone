@@ -29,9 +29,23 @@ const GRIDLINE = 1;
 const FREEZE_LINE = 2;
 /** Size of the triangles marking hidden rows in the row headers. */
 export const HIDDEN_MARKER = 5;
+/** Red of the corner marking data that fails validation (as in Sheets). */
+const INVALID_MARK = '#d93025';
 /** Size of a filter button, and its gap from the cell's right edge (CSS px). */
 export const FILTER_BUTTON = 16;
 export const FILTER_BUTTON_INSET = 3;
+
+/** What a cell shows besides its text: corner marks, a dropdown arrow, a checkbox. */
+export interface CellMarks {
+  /** Has a note: a black corner, top right. */
+  note?: boolean;
+  /** Fails its data validation: a red corner, top right. */
+  invalid?: boolean;
+  /** Has a dropdown (data validation list): an arrow at the right. */
+  dropdown?: boolean;
+  /** Is a checkbox: whether it's ticked. */
+  checkbox?: boolean;
+}
 
 export interface PaintInput {
   ctx: CanvasRenderingContext2D;
@@ -53,6 +67,8 @@ export interface PaintInput {
   theme: GridTheme;
   /** Font family of cells without one of their own. */
   fontFamily: string;
+  /** Marks for the cells in `range` (only cells that have some), by `row:col`. */
+  marks: (range: CellRange) => Map<string, CellMarks>;
   /** The filter: buttons go in its first row; `active` columns are filtered. */
   filter: { range: CellRange; active: ReadonlySet<number> } | null;
   headerFont: string;
@@ -208,7 +224,75 @@ function paintCells(input: PaintInput, pane: Pane) {
 
     paintBorders(input, pane);
     paintText(ctx, dpr, runs);
+    paintMarks(input, pane);
     paintFilterButtons(input, pane);
+  }
+  ctx.restore();
+}
+
+/** Corner marks (notes, invalid data), dropdown arrows and checkboxes of the visible cells. */
+function paintMarks(input: PaintInput, pane: Pane) {
+  const { ctx, dpr, layout, theme } = input;
+  const marks = input.marks({
+    top: pane.rowStart,
+    bottom: pane.rowEnd - 1,
+    left: pane.colStart,
+    right: pane.colEnd - 1,
+  });
+  if (marks.size === 0) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  for (const [key, mark] of marks) {
+    const [row, col] = key.split(':').map(Number);
+    const merge = findMerge(input.merges, row, col);
+    const left = layout.paneX(merge?.left ?? col, pane.scrolledX);
+    const top = layout.paneY(merge?.top ?? row, pane.scrolledY);
+    const right = layout.paneX((merge?.right ?? col) + 1, pane.scrolledX) - GRIDLINE;
+    const bottom = layout.paneY((merge?.bottom ?? row) + 1, pane.scrolledY) - GRIDLINE;
+    if (right <= left || bottom <= top) continue;
+    const corner = (color: string, size: number) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(right - size, top);
+      ctx.lineTo(right, top);
+      ctx.lineTo(right, top + size);
+      ctx.closePath();
+      ctx.fill();
+    };
+    if (mark.invalid) corner(INVALID_MARK, 7);
+    if (mark.note) corner(theme.text, 5);
+    if (mark.dropdown) {
+      const cx = right - 8;
+      const cy = (top + bottom) / 2;
+      ctx.fillStyle = theme.headerText;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4, cy - 2);
+      ctx.lineTo(cx + 4, cy - 2);
+      ctx.lineTo(cx, cy + 2.5);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (mark.checkbox !== undefined) {
+      const size = Math.min(14, bottom - top - 4, right - left - 4);
+      const x = Math.round((left + right - size) / 2) + 0.5;
+      const y = Math.round((top + bottom - size) / 2) + 0.5;
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = mark.checkbox ? theme.accent : theme.headerText;
+      ctx.fillStyle = mark.checkbox ? theme.accent : theme.background;
+      ctx.beginPath();
+      ctx.roundRect(x, y, size, size, 2);
+      ctx.fill();
+      ctx.stroke();
+      if (mark.checkbox) {
+        ctx.strokeStyle = theme.background;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x + size * 0.22, y + size * 0.52);
+        ctx.lineTo(x + size * 0.42, y + size * 0.72);
+        ctx.lineTo(x + size * 0.78, y + size * 0.3);
+        ctx.stroke();
+      }
+    }
   }
   ctx.restore();
 }

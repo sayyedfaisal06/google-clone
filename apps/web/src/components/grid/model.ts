@@ -8,7 +8,9 @@ import {
   MAX_ROWS,
 } from './constants.ts';
 import { alignmentOf, formatValue, numberFormat } from './format.ts';
+import type { SheetChart } from './chart-data.ts';
 import type { ConditionalFormat } from './conditional.ts';
+import type { Validation } from './validation.ts';
 import type { Alignment, CellFormat } from './format.ts';
 import type { Formula } from './formula/formula.ts';
 import type { Value } from './formula/values.ts';
@@ -38,6 +40,13 @@ export interface FormatChange {
   after: CellFormat | undefined;
 }
 
+export interface NoteChange {
+  row: number;
+  col: number;
+  before: string | undefined;
+  after: string | undefined;
+}
+
 export interface SizeChange {
   axis: Axis;
   index: number;
@@ -65,10 +74,13 @@ export interface SheetFilter {
 export interface Edit {
   cells?: CellChange[];
   formats?: FormatChange[];
+  notes?: NoteChange[];
   sizes?: SizeChange[];
   hidden?: HiddenChange[];
   merges?: { before: CellRange[]; after: CellRange[] };
   conditionalFormats?: { before: ConditionalFormat[]; after: ConditionalFormat[] };
+  validations?: { before: Validation[]; after: Validation[] };
+  charts?: { before: SheetChart[]; after: SheetChart[] };
   /** Rows or columns inserted, deleted or moved: written first, undone last (see #write). */
   structure?: StructureChange;
   /** Frozen rows and columns, `[rows, columns]`. */
@@ -113,12 +125,16 @@ export class SheetModel {
 
   readonly #cells = new Map<number, Map<number, CellInput>>();
   readonly #formats = new Map<number, Map<number, CellFormat>>();
+  /** Cell notes (Insert > Note), by row then column. */
+  readonly #notes = new Map<number, Map<number, string>>();
   readonly #sizes: Record<Axis, Map<number, number>> = { rows: new Map(), columns: new Map() };
   /** Heights rows need for their text (bigger fonts, line breaks, wrapping), where over the default. */
   readonly #autoHeights = new Map<number, number>();
   readonly #hidden: Record<Axis, Set<number>> = { rows: new Set(), columns: new Set() };
   #merges: CellRange[] = [];
   #conditionalFormats: ConditionalFormat[] = [];
+  #validations: Validation[] = [];
+  #charts: SheetChart[] = [];
   #filter: SheetFilter | null = null;
   /** Rows the filter hides (worked out from it and the cells). */
   readonly #filtered = new Set<number>();
@@ -142,6 +158,7 @@ export class SheetModel {
     // Inputs and formats are never changed in place, so they can be shared.
     for (const [row, cols] of this.#cells) copy.#cells.set(row, new Map(cols));
     for (const [row, cols] of this.#formats) copy.#formats.set(row, new Map(cols));
+    for (const [row, cols] of this.#notes) copy.#notes.set(row, new Map(cols));
     for (const axis of ['rows', 'columns'] as const) {
       for (const [index, size] of this.#sizes[axis]) copy.#sizes[axis].set(index, size);
       for (const index of this.#hidden[axis]) copy.#hidden[axis].add(index);
@@ -149,6 +166,8 @@ export class SheetModel {
     for (const [row, height] of this.#autoHeights) copy.#autoHeights.set(row, height);
     copy.#merges = [...this.#merges];
     copy.#conditionalFormats = [...this.#conditionalFormats];
+    copy.#validations = [...this.#validations];
+    copy.#charts = [...this.#charts];
     copy.#filter = this.#filter;
     copy.#refilter();
     return copy;
@@ -244,6 +263,20 @@ export class SheetModel {
     }
   }
 
+  noteAt(row: number, col: number): string | undefined {
+    return this.#notes.get(row)?.get(col);
+  }
+
+  /** Every cell with a note inside `range`, as `[row, col, note]`. */
+  *notesIn(range: CellRange): Generator<[number, number, string]> {
+    for (const [row, cols] of this.#notes) {
+      if (row < range.top || row > range.bottom) continue;
+      for (const [col, note] of cols) {
+        if (col >= range.left && col <= range.right) yield [row, col, note];
+      }
+    }
+  }
+
   /** Every cell with its own format inside `range`. */
   *formatsIn(range: CellRange): Generator<[number, number, CellFormat]> {
     for (const [row, cols] of this.#formats) {
@@ -297,6 +330,16 @@ export class SheetModel {
   /** Conditional formatting rules, in the order they're checked. */
   get conditionalFormats(): readonly ConditionalFormat[] {
     return this.#conditionalFormats;
+  }
+
+  /** Charts over the grid, back to front. */
+  get charts(): readonly SheetChart[] {
+    return this.#charts;
+  }
+
+  /** Data validation rules; the first covering a cell applies. */
+  get validations(): readonly Validation[] {
+    return this.#validations;
   }
 
   mergeAt(row: number, col: number): CellRange | null {
@@ -389,12 +432,14 @@ export class SheetModel {
     if (change.axis === 'rows') {
       remapKeys(this.#cells, lines);
       remapKeys(this.#formats, lines);
+      remapKeys(this.#notes, lines);
       remapKeys(this.#autoHeights, lines);
       this.rowCount = Math.max(1, Math.min(MAX_ROWS, this.rowCount + delta));
       this.#rows = null;
     } else {
       for (const cols of this.#cells.values()) remapKeys(cols, lines);
       for (const cols of this.#formats.values()) remapKeys(cols, lines);
+      for (const cols of this.#notes.values()) remapKeys(cols, lines);
       this.columnCount = Math.max(1, Math.min(MAX_COLUMNS, this.columnCount + delta));
       this.#columns = null;
     }
@@ -412,6 +457,9 @@ export class SheetModel {
     for (const change of edit.formats ?? []) {
       setIn(this.#formats, change.row, change.col, change[side]);
       refit.add(change.row);
+    }
+    for (const change of edit.notes ?? []) {
+      setIn(this.#notes, change.row, change.col, change[side]);
     }
     const resizedColumns = new Set<number>();
     for (const change of edit.sizes ?? []) {
@@ -432,6 +480,8 @@ export class SheetModel {
     if (edit.frozen) [this.frozenRows, this.frozenColumns] = edit.frozen[side];
     if (edit.filter) this.#filter = edit.filter[side];
     if (edit.conditionalFormats) this.#conditionalFormats = edit.conditionalFormats[side];
+    if (edit.validations) this.#validations = edit.validations[side];
+    if (edit.charts) this.#charts = edit.charts[side];
     if (edit.cells?.length) {
       this.workbook.engine.cellsChanged(
         this,

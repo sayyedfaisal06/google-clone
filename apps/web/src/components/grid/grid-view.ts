@@ -7,6 +7,7 @@ import {
   adjustDecimals,
   borderEdit,
   clearEdit,
+  EditBuilder,
   fillDownTarget,
   fillEdit,
   formatEdit,
@@ -37,7 +38,12 @@ import {
   ROW_GROWTH,
 } from './constants.ts';
 import { ContextMenu } from './context-menu.ts';
+import type { SheetChart } from './chart-data.ts';
+import { ChartLayer } from './charts.ts';
+import { DropdownList } from './dropdown-list.ts';
+import styles from './Grid.module.css';
 import { FilterMenu } from './filter-menu.ts';
+import { Formula } from './formula/formula.ts';
 import { FormulaError } from './formula/values.ts';
 import type { Value } from './formula/values.ts';
 import type { MenuItem } from './context-menu.ts';
@@ -73,7 +79,9 @@ import {
 import type { Direction, NavContext } from './navigation.ts';
 import { SelectionOverlays } from './overlays.ts';
 import type { OverlayReference } from './overlays.ts';
+import { NoteBox } from './note-box.ts';
 import { FILTER_BUTTON, FILTER_BUTTON_INSET, HIDDEN_MARKER, paintGrid } from './render.ts';
+import type { CellMarks } from './render.ts';
 import {
   addRange,
   cellAddress,
@@ -93,6 +101,8 @@ import type { CellPosition, CellRange, Selection } from './selection.ts';
 import type { StructureChange } from './structure.ts';
 import { lineMap, mapRange } from './structure.ts';
 import { FunctionHint, FunctionSuggestions } from './suggestions.ts';
+import { dropdownOptions, invalidMessage, isValid, validationAt } from './validation.ts';
+import type { Validation } from './validation.ts';
 import { cellFont, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
 import type { Step } from './workbook.ts';
@@ -231,6 +241,16 @@ export class GridView implements GridCommands {
   readonly #hint: FunctionHint;
   readonly #conditional: ConditionalStyles;
   readonly #filterMenu: FilterMenu;
+  readonly #noteBox: NoteBox;
+  readonly #charts: ChartLayer;
+  #selectedChart: number | null = null;
+  /** Counts the sheet's changes, so charts redraw only when it changes. */
+  #version = 0;
+  readonly #dropdown: DropdownList;
+  readonly #toast: HTMLElement;
+  #toastTimer = 0;
+  /** The cell whose note is showing on hover. */
+  #hoverNote: string | null = null;
   readonly #resizeObserver: ResizeObserver;
   readonly #listeners = new AbortController();
   readonly #unsubscribe: () => void;
@@ -262,6 +282,9 @@ export class GridView implements GridCommands {
   /** Ctrl+Shift+V was pressed: the paste that follows is values only. */
   #pasteValuesOnly = false;
   #dpr = 1;
+  /** View zoom (1 = 100%): layout is in unzoomed px; the canvas and DOM layers are scaled. */
+  #zoom = 1;
+  /** Unzoomed size of the view. */
   #width = 0;
   #height = 0;
   #frame = 0;
@@ -297,6 +320,25 @@ export class GridView implements GridCommands {
     this.#menu = new ContextMenu(elements.container, () => this.focus());
     this.#conditional = new ConditionalStyles(model);
     this.#filterMenu = new FilterMenu(elements.container, () => this.focus());
+    this.#noteBox = new NoteBox(elements.container, () => this.focus());
+    this.#charts = new ChartLayer(elements.container, {
+      select: (id) => {
+        this.#selectedChart = id;
+        if (id === null) this.focus();
+        this.#scheduleRender();
+      },
+      move: (id, x, y) => this.#moveChart(id, x, y),
+      resize: (id, width, height) => this.#changeChart(id, { width, height }),
+      edit: (id) => this.#controller?.openChartEditor(id),
+      remove: (id) => this.removeChart(id),
+      shortcut: (event) => this.#onIdleKey(event),
+    });
+    this.#dropdown = new DropdownList(elements.container, () => this.focus());
+    this.#toast = document.createElement('div');
+    this.#toast.className = styles.toast;
+    this.#toast.setAttribute('role', 'alert');
+    this.#toast.hidden = true;
+    elements.container.append(this.#toast);
     this.#hint = new FunctionHint(elements.container, elements.editor);
     this.#suggestions = new FunctionSuggestions(elements.container, elements.editor, (name) =>
       this.#acceptSuggestion(name),
@@ -353,7 +395,10 @@ export class GridView implements GridCommands {
     this.#watchDpr();
     this.#unsubscribe = model.subscribe(this.#onModelChange);
     // A formula typed on another sheet outlines its references here as it changes.
-    this.#unsubscribeController = this.#controller?.subscribe(this.#scheduleRender) ?? (() => {});
+    this.#zoom = this.#controller?.zoom ?? 1;
+    this.#editor.zoom = this.#zoom;
+    this.#unsubscribeController =
+      this.#controller?.subscribe(this.#onControllerChange) ?? (() => {});
     this.#controller?.attach(this);
     this.#updateLabel();
     if (document.activeElement === document.body) this.focus();
@@ -377,6 +422,11 @@ export class GridView implements GridCommands {
     this.#unsubscribeController();
     this.#menu.close(false);
     this.#filterMenu.close(false);
+    this.#noteBox.hide();
+    this.#charts.destroy();
+    this.#dropdown.close(false);
+    clearTimeout(this.#toastTimer);
+    this.#toast.remove();
     this.#suggestions.destroy();
     this.#hint.destroy();
     this.#overlays.destroy();
@@ -581,6 +631,11 @@ export class GridView implements GridCommands {
     );
   }
 
+  sortBy(ascending: boolean, wholeSheet: boolean) {
+    if (wholeSheet) this.sortSheet(this.#selection.active.col, ascending);
+    else this.sortRange(ascending);
+  }
+
   /** Sorts the selected range's rows by the active cell's column. */
   sortRange(ascending: boolean) {
     const range = currentRange(this.#selection);
@@ -645,7 +700,9 @@ export class GridView implements GridCommands {
       a === '' ? 1 : b === '' ? -1 : collator.compare(a, b),
     );
     const data = { ...filter.range, top: filter.range.top + 1 };
-    this.#filterMenu.open(layout.colX(col + 1) - 240, layout.rowY(filter.range.top + 1) + 2, {
+    const zoom = this.#zoom;
+    const x = layout.colX(col + 1) * zoom - 240;
+    this.#filterMenu.open(x, (layout.rowY(filter.range.top + 1) + 2) * zoom, {
       label: `Filter column ${columnLabel(col)}`,
       values: sorted,
       hidden: new Set(filter.hidden[col] ?? []),
@@ -659,6 +716,228 @@ export class GridView implements GridCommands {
         if (hidden.length > 0) next[col] = hidden;
         else delete next[col];
         this.#apply({ filter: { before: current, after: { ...current, hidden: next } } });
+      },
+    });
+  }
+
+  /** Writes or changes the active cell's note (Shift+F2), in a box by the cell. */
+  editNote() {
+    const { active } = this.#selection;
+    const model = this.#model;
+    const layout = this.#layout();
+    this.#scrollIntoView(active);
+    const zoom = this.#zoom;
+    this.#noteBox.edit(
+      model.noteAt(active.row, active.col) ?? '',
+      layout.colX(active.col + 1) * zoom + 4,
+      layout.rowY(active.row) * zoom,
+      `Note for ${cellAddress(active)}`,
+      (text) => {
+        if (text !== null) this.#setNote(active, text.trim() ? text : undefined);
+      },
+    );
+  }
+
+  deleteNote() {
+    this.#setNote(this.#selection.active, undefined);
+  }
+
+  #setNote(cell: CellPosition, note: string | undefined) {
+    const before = this.#model.noteAt(cell.row, cell.col);
+    if (before === note) return;
+    this.#apply({
+      notes: [{ row: cell.row, col: cell.col, before, after: note }],
+      range: rangeOf(cell),
+    });
+  }
+
+  /** Shows the note of the cell under the pointer, if it has one. */
+  #showNoteAt(point: Point) {
+    if (this.#noteBox.editing) return;
+    const layout = this.#layout();
+    const hit = layout.hitTest(point.x, point.y);
+    const note = hit.area === 'cell' ? this.#model.noteAt(hit.row, hit.col) : undefined;
+    const key = note === undefined ? null : `${hit.row}:${hit.col}`;
+    if (key === this.#hoverNote) return;
+    this.#hoverNote = key;
+    if (note === undefined) {
+      this.#noteBox.hide();
+      return;
+    }
+    const zoom = this.#zoom;
+    this.#noteBox.show(note, layout.colX(hit.col + 1) * zoom + 4, layout.rowY(hit.row) * zoom);
+  }
+
+  /** Replaces the sheet's data validation rules (undoably). */
+  setValidations(validations: Validation[]) {
+    const before = [...this.#model.validations];
+    this.#apply({ validations: { before, after: validations } });
+  }
+
+  /** Insert > Checkbox: makes the selection checkboxes; empty cells start unticked. */
+  insertCheckbox() {
+    const model = this.#model;
+    const ranges = this.#selection.ranges;
+    const id = Math.max(0, ...model.validations.map((v) => v.id)) + 1;
+    const builder = new EditBuilder(model);
+    for (const range of ranges) {
+      for (let row = range.top; row <= range.bottom; row++) {
+        for (let col = range.left; col <= range.right; col++) {
+          if (model.isEmpty(row, col)) builder.setInput(row, col, false);
+        }
+      }
+    }
+    const validations = {
+      before: [...model.validations],
+      after: [
+        ...model.validations,
+        { id, ranges: [...ranges], rule: { kind: 'checkbox' as const }, reject: false },
+      ],
+    };
+    this.#apply(builder.build({ validations }) ?? { validations });
+  }
+
+  /** Insert > Dropdown: a dropdown on the selection, with two options to edit (as in Sheets). */
+  insertDropdown() {
+    const model = this.#model;
+    const id = Math.max(0, ...model.validations.map((v) => v.id)) + 1;
+    this.setValidations([
+      ...model.validations,
+      {
+        id,
+        ranges: [...this.#selection.ranges],
+        rule: { kind: 'list', values: ['Option 1', 'Option 2'] },
+        reject: true,
+      },
+    ]);
+  }
+
+  /** Ticks (or unticks, if the active cell is ticked) the checkboxes in the selection. */
+  #toggleCheckboxes() {
+    const model = this.#model;
+    const { active } = this.#selection;
+    const tick = model.getValue(active.row, active.col) !== true;
+    const builder = new EditBuilder(model);
+    for (const range of this.#selection.ranges) {
+      for (let row = range.top; row <= range.bottom; row++) {
+        for (let col = range.left; col <= range.right; col++) {
+          if (validationAt(model, row, col)?.rule.kind === 'checkbox') {
+            builder.setInput(row, col, tick);
+          }
+        }
+      }
+    }
+    this.#apply(builder.build({ range: currentRange(this.#selection) }));
+  }
+
+  /** Opens the active cell's dropdown (data validation list) under it. */
+  #openDropdown() {
+    const model = this.#model;
+    const { active } = this.#selection;
+    const validation = validationAt(model, active.row, active.col);
+    if (!validation) return;
+    const layout = this.#layout();
+    this.#scrollIntoView(active);
+    const zoom = this.#zoom;
+    this.#dropdown.open(
+      layout.colX(active.col) * zoom,
+      layout.rowY(active.row + 1) * zoom + 2,
+      dropdownOptions(model, validation.rule),
+      model.getDisplay(active.row, active.col)?.text ?? '',
+      (value) => this.#apply(inputEdit(model, active, value)),
+    );
+  }
+
+  /** A checkbox or dropdown arrow under a point (in a cell with data validation), if any. */
+  #cellControlAt(
+    layout: GridLayout,
+    point: Point,
+  ): { kind: 'checkbox' | 'dropdown'; cell: CellPosition } | null {
+    const hit = layout.hitTest(point.x, point.y);
+    if (hit.area !== 'cell') return null;
+    const rule = validationAt(this.#model, hit.row, hit.col)?.rule;
+    if (!rule || rule.kind === 'condition') return null;
+    const cell = { row: hit.row, col: hit.col };
+    const left = layout.colX(hit.col);
+    const right = layout.colX(hit.col + 1);
+    const top = layout.rowY(hit.row);
+    const bottom = layout.rowY(hit.row + 1);
+    if (rule.kind === 'checkbox') {
+      const x = (left + right) / 2;
+      const y = (top + bottom) / 2;
+      return Math.abs(point.x - x) <= 9 && Math.abs(point.y - y) <= 9
+        ? { kind: 'checkbox', cell }
+        : null;
+    }
+    return point.x >= right - 18 ? { kind: 'dropdown', cell } : null;
+  }
+
+  /**
+   * Insert > Chart: a column chart of the selection (or, for one cell, the data around it), next
+   * to it; its editor opens.
+   */
+  insertChart() {
+    const model = this.#model;
+    const selected = currentRange(this.#selection);
+    const range = isSingleCell(selected)
+      ? dataRegion(this.#selection.active, this.#navContext())
+      : selected;
+    // A first row with text names the series.
+    let headers = false;
+    for (let col = range.left; col <= range.right; col++) {
+      if (typeof model.getValue(range.top, col) === 'string') headers = true;
+    }
+    const id = Math.max(0, ...model.charts.map((chart) => chart.id)) + 1;
+    const chart: SheetChart = {
+      id,
+      type: 'column',
+      range,
+      headers: headers && range.bottom > range.top,
+      title: '',
+      anchor: {
+        row: range.top,
+        col: Math.min(range.right + 2, model.columnCount - 1),
+        dx: 0,
+        dy: 0,
+      },
+      width: 480,
+      height: 300,
+    };
+    this.#apply({ charts: { before: [...model.charts], after: [...model.charts, chart] } });
+    this.#selectedChart = id;
+    this.#controller?.openChartEditor(id);
+  }
+
+  /** Replaces a chart with a changed version (undoably). */
+  setChart(chart: SheetChart) {
+    const before = [...this.#model.charts];
+    const after = before.map((c) => (c.id === chart.id ? chart : c));
+    this.#apply({ charts: { before, after } });
+  }
+
+  removeChart(id: number) {
+    const before = [...this.#model.charts];
+    this.#selectedChart = null;
+    this.#apply({ charts: { before, after: before.filter((chart) => chart.id !== id) } });
+    this.focus();
+  }
+
+  #changeChart(id: number, patch: Partial<SheetChart>) {
+    const chart = this.#model.charts.find((c) => c.id === id);
+    if (chart) this.setChart({ ...chart, ...patch });
+  }
+
+  /** A dragged chart's new top-left corner (sheet px) as the cell it's in and an offset. */
+  #moveChart(id: number, x: number, y: number) {
+    const layout = this.#layout();
+    const col = layout.columnAt(Math.max(HEADER_WIDTH, x));
+    const row = layout.rowAt(Math.max(HEADER_HEIGHT, y));
+    this.#changeChart(id, {
+      anchor: {
+        row,
+        col,
+        dx: Math.max(0, x - layout.colX(col)),
+        dy: Math.max(0, y - layout.rowY(row)),
       },
     });
   }
@@ -721,6 +1000,7 @@ export class GridView implements GridCommands {
   // Rendering and scrolling
 
   #onModelChange = () => {
+    this.#version++;
     this.#conditional.clear();
     this.#syncSpacer();
     this.#updateLabel();
@@ -730,8 +1010,11 @@ export class GridView implements GridCommands {
 
   #syncSpacer() {
     const { spacer } = this.#elements;
-    spacer.style.width = `${Math.min(HEADER_WIDTH + this.#model.columns.total, MAX_SCROLL_SIZE)}px`;
-    spacer.style.height = `${Math.min(HEADER_HEIGHT + this.#model.rows.total, MAX_SCROLL_SIZE)}px`;
+    const zoom = this.#zoom;
+    const width = (HEADER_WIDTH + this.#model.columns.total) * zoom;
+    const height = (HEADER_HEIGHT + this.#model.rows.total) * zoom;
+    spacer.style.width = `${Math.min(width, MAX_SCROLL_SIZE)}px`;
+    spacer.style.height = `${Math.min(height, MAX_SCROLL_SIZE)}px`;
   }
 
   #onScroll = () => {
@@ -750,15 +1033,25 @@ export class GridView implements GridCommands {
 
   #resize = () => {
     const dpr = window.devicePixelRatio || 1;
-    const { canvas, container, scroller } = this.#elements;
-    const width = scroller.clientWidth;
-    const height = scroller.clientHeight;
+    const { canvas, container, scroller, overlay, controls } = this.#elements;
+    const zoom = this.#zoom;
+    const width = scroller.clientWidth / zoom;
+    const height = scroller.clientHeight / zoom;
 
     this.#dpr = dpr;
     this.#width = width;
     this.#height = height;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    canvas.width = Math.round(scroller.clientWidth * dpr);
+    canvas.height = Math.round(scroller.clientHeight * dpr);
+    // DOM layers are laid out unzoomed and scaled, like the canvas.
+    for (const layer of [overlay, controls]) {
+      Object.assign(layer.style, {
+        width: `${width}px`,
+        height: `${height}px`,
+        transform: zoom === 1 ? '' : `scale(${zoom})`,
+        transformOrigin: '0 0',
+      });
+    }
     canvas.style.width = `${canvas.width / dpr}px`;
     canvas.style.height = `${canvas.height / dpr}px`;
 
@@ -782,6 +1075,22 @@ export class GridView implements GridCommands {
     this.#dprQuery.addEventListener('change', this.#onDprChange);
   }
 
+  /** The controller changed: a new zoom, or a formula typed on another sheet to outline here. */
+  #onControllerChange = () => {
+    const zoom = this.#controller?.zoom ?? 1;
+    if (zoom === this.#zoom) {
+      this.#scheduleRender();
+      return;
+    }
+    // Keep the same cells at the top left.
+    const before = this.#layout();
+    this.#zoom = zoom;
+    this.#editor.zoom = zoom;
+    this.#syncSpacer();
+    this.#resize();
+    this.#scrollContentTo(before.scrollLeft, before.scrollTop);
+  };
+
   #onDprChange = () => {
     this.#watchDpr();
     this.#resize();
@@ -799,7 +1108,8 @@ export class GridView implements GridCommands {
     const drag = this.#drag;
     paintGrid({
       ctx: this.#ctx,
-      dpr: this.#dpr,
+      // The canvas maps unzoomed px to device px.
+      dpr: this.#dpr * this.#zoom,
       layout,
       display: this.#display,
       merges: model.merges,
@@ -809,6 +1119,7 @@ export class GridView implements GridCommands {
       selection: this.#selection,
       theme: this.#theme,
       style: this.#style,
+      marks: this.#marks,
       fontFamily: this.#theme.fontFamily,
       filter: model.filter
         ? {
@@ -834,11 +1145,68 @@ export class GridView implements GridCommands {
       this.#editor.mode !== 'idle' ? 'none' : this.#touchMode ? 'touch' : 'mouse',
     );
     if (this.#editor.cell) this.#placeEditor(layout);
+    this.#charts.update(layout, model, this.#selectedChart, this.#zoom, this.#version);
     this.#mirror.scheduleUpdate(() => this.#mirrorSnapshot(layout));
     this.#growIfNearEnd(layout);
   }
 
-  #display = (row: number, col: number) => this.#model.getDisplay(row, col);
+  /** What a cell shows; a checkbox shows no text (it's drawn as a box, see #marks). */
+  #display = (row: number, col: number) => {
+    if (validationAt(this.#model, row, col)?.rule.kind === 'checkbox') {
+      return { text: '', align: 'center' as const };
+    }
+    return this.#model.getDisplay(row, col);
+  };
+
+  /** Notes, invalid data, dropdowns and checkboxes in a range of cells (for painting). */
+  #marks = (range: CellRange): Map<string, CellMarks> => {
+    const model = this.#model;
+    const marks = new Map<string, CellMarks>();
+    const mark = (row: number, col: number) => {
+      const key = `${row}:${col}`;
+      let found = marks.get(key);
+      if (!found) {
+        found = {};
+        marks.set(key, found);
+      }
+      return found;
+    };
+    for (const [row, col] of model.notesIn(range)) mark(row, col).note = true;
+    for (const validation of model.validations) {
+      for (const r of validation.ranges) {
+        const top = Math.max(r.top, range.top);
+        const bottom = Math.min(r.bottom, range.bottom);
+        const left = Math.max(r.left, range.left);
+        const right = Math.min(r.right, range.right);
+        for (let row = top; row <= bottom; row++) {
+          if (model.isRowHidden(row)) continue;
+          for (let col = left; col <= right; col++) {
+            if (validationAt(model, row, col) !== validation) continue;
+            const value = model.getValue(row, col);
+            const found = mark(row, col);
+            if (validation.rule.kind === 'checkbox') found.checkbox = value === true;
+            else if (validation.rule.kind !== 'condition') found.dropdown = true;
+            if (!isValid(model, validation, row, col, value)) found.invalid = true;
+          }
+        }
+      }
+    }
+    return marks;
+  };
+
+  showMessage(message: string) {
+    this.#showToast(message);
+  }
+
+  /** Shows a short message at the bottom of the grid (e.g. why input was rejected). */
+  #showToast(message: string) {
+    this.#toast.textContent = message;
+    this.#toast.hidden = false;
+    clearTimeout(this.#toastTimer);
+    this.#toastTimer = window.setTimeout(() => {
+      this.#toast.hidden = true;
+    }, 4000);
+  }
 
   /** A cell's format as drawn: its own, with conditional formatting over it. */
   #style = (row: number, col: number): CellFormat | undefined => {
@@ -858,13 +1226,13 @@ export class GridView implements GridCommands {
       this.#width,
       this.#height,
       toContent(
-        scroller.scrollLeft,
-        scroller.scrollWidth - scroller.clientWidth,
+        scroller.scrollLeft / this.#zoom,
+        (scroller.scrollWidth - scroller.clientWidth) / this.#zoom,
         model.columns.total - (this.#width - HEADER_WIDTH),
       ),
       toContent(
-        scroller.scrollTop,
-        scroller.scrollHeight - scroller.clientHeight,
+        scroller.scrollTop / this.#zoom,
+        (scroller.scrollHeight - scroller.clientHeight) / this.#zoom,
         model.rows.total - (this.#height - HEADER_HEIGHT),
       ),
     );
@@ -873,16 +1241,19 @@ export class GridView implements GridCommands {
   #scrollContentTo(left: number, top: number) {
     const model = this.#model;
     const { scroller } = this.#elements;
-    scroller.scrollLeft = toScroll(
-      Math.max(0, left),
-      scroller.scrollWidth - scroller.clientWidth,
-      model.columns.total - (this.#width - HEADER_WIDTH),
-    );
-    scroller.scrollTop = toScroll(
-      Math.max(0, top),
-      scroller.scrollHeight - scroller.clientHeight,
-      model.rows.total - (this.#height - HEADER_HEIGHT),
-    );
+    const zoom = this.#zoom;
+    scroller.scrollLeft =
+      toScroll(
+        Math.max(0, left),
+        (scroller.scrollWidth - scroller.clientWidth) / zoom,
+        model.columns.total - (this.#width - HEADER_WIDTH),
+      ) * zoom;
+    scroller.scrollTop =
+      toScroll(
+        Math.max(0, top),
+        (scroller.scrollHeight - scroller.clientHeight) / zoom,
+        model.rows.total - (this.#height - HEADER_HEIGHT),
+      ) * zoom;
   }
 
   /** Scrolls the least amount that shows `cell` (cells in frozen rows/columns are always shown). */
@@ -1071,15 +1442,20 @@ export class GridView implements GridCommands {
   // ---------------------------------------------------------------------------------------------
   // Pointer
 
+  /** Where an event happened in the grid, in unzoomed px (as the layout measures). */
   #localPoint(event: MouseEvent): Point {
     const rect = this.#elements.container.getBoundingClientRect();
-    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    return {
+      x: (event.clientX - rect.left) / this.#zoom,
+      y: (event.clientY - rect.top) / this.#zoom,
+    };
   }
 
   /** Inside the grid and not on a scrollbar. */
   #inClientArea({ x, y }: Point): boolean {
     const { scroller } = this.#elements;
-    return x >= 0 && y >= 0 && x < scroller.clientWidth && y < scroller.clientHeight;
+    const zoom = this.#zoom;
+    return x >= 0 && y >= 0 && x < scroller.clientWidth / zoom && y < scroller.clientHeight / zoom;
   }
 
   #cellAtClamped(point: Point): CellPosition {
@@ -1101,6 +1477,10 @@ export class GridView implements GridCommands {
     if (!this.#inClientArea(point)) return;
 
     this.#touchMode = event.pointerType === 'touch';
+    if (this.#selectedChart !== null) {
+      this.#selectedChart = null;
+      this.#scheduleRender();
+    }
     if (!this.#touchMode && this.#startPointing(point, event)) return;
     this.focus();
     this.#menu.close(false);
@@ -1117,6 +1497,13 @@ export class GridView implements GridCommands {
     const filterColumn = this.#filterButtonAt(layout, point);
     if (filterColumn !== null) {
       this.#openFilterMenu(filterColumn);
+      return;
+    }
+    const control = this.#cellControlAt(layout, point);
+    if (control && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+      this.#selectCell(control.cell, false);
+      if (control.kind === 'checkbox') this.#toggleCheckboxes();
+      else this.#openDropdown();
       return;
     }
     const resize = this.#resizeTarget(layout, point);
@@ -1260,6 +1647,7 @@ export class GridView implements GridCommands {
       // Over the scroller or its spacer (which covers the sheet), not the editor or handles.
       if (event.pointerType === 'mouse' && this.#elements.scroller.contains(event.target as Node)) {
         this.#updateCursor(point);
+        this.#showNoteAt(point);
       }
       return;
     }
@@ -1751,7 +2139,7 @@ export class GridView implements GridCommands {
         action: () => this.unhideLines(axis),
       });
     }
-    this.#menu.open(x, y, rows ? 'Row actions' : 'Column actions', items);
+    this.#menu.open(x * this.#zoom, y * this.#zoom, rows ? 'Row actions' : 'Column actions', items);
   }
 
   /** Inserting and deleting rows/columns around the selected cells. */
@@ -1779,8 +2167,14 @@ export class GridView implements GridCommands {
       { label: 'Paste values only', action: () => void this.#pasteValuesFromMenu() },
       ...(this.#clip ? [{ label: 'Paste format only', action: () => this.#pasteFormats() }] : []),
     ];
-    this.#menu.open(x, y, 'Cell actions', [
+    const hasNote = this.#model.noteAt(active.row, active.col) !== undefined;
+    const notes = [
+      { label: hasNote ? 'Edit note' : 'Insert note', action: () => this.editNote() },
+      ...(hasNote ? [{ label: 'Delete note', action: () => this.deleteNote() }] : []),
+    ];
+    this.#menu.open(x * this.#zoom, y * this.#zoom, 'Cell actions', [
       ...pastes,
+      ...notes,
       ...sorts,
       { label: `Insert ${rows} above`, action: () => this.insertLines('rows', false) },
       { label: `Insert ${rows} below`, action: () => this.insertLines('rows', true) },
@@ -1833,18 +2227,16 @@ export class GridView implements GridCommands {
       this.#cancelEdit();
     } else if (key === 'Enter' && !event.altKey && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
-      this.#commitEdit();
-      this.#advance(shiftKey ? 'up' : 'down');
+      if (this.#commitEdit(true)) this.#advance(shiftKey ? 'up' : 'down');
     } else if (key === 'Tab') {
       event.preventDefault();
-      this.#commitEdit();
-      this.#advance(shiftKey ? 'left' : 'right');
+      if (this.#commitEdit(true)) this.#advance(shiftKey ? 'left' : 'right');
     } else if (this.#editor.mode === 'enter' && ARROWS[key]) {
       // After typing into a cell, arrow keys point at cells for a formula, or commit and move (in
       // caret mode they move the caret).
       event.preventDefault();
       if (plain && this.#pointByKey(ARROWS[key], shiftKey)) return;
-      this.#commitEdit();
+      if (!this.#commitEdit(true)) return;
       this.#onIdleKey(event);
     }
   }
@@ -1926,6 +2318,33 @@ export class GridView implements GridCommands {
       this.#openFilterMenu(this.#selection.active.col);
       return;
     }
+    const { active } = this.#selection;
+    const activeRule = validationAt(this.#model, active.row, active.col)?.rule;
+    if (
+      altKey &&
+      key === 'ArrowDown' &&
+      (activeRule?.kind === 'list' || activeRule?.kind === 'range')
+    ) {
+      event.preventDefault();
+      this.#openDropdown();
+      return;
+    }
+    if (
+      key === ' ' &&
+      !shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      activeRule?.kind === 'checkbox'
+    ) {
+      event.preventDefault();
+      this.#toggleCheckboxes();
+      return;
+    }
+    if (shortcut && !altKey && !shiftKey && code === 'KeyP') {
+      event.preventDefault();
+      this.#controller?.print();
+      return;
+    }
     // Find (Ctrl+F) and find and replace (Ctrl+H; Cmd+Shift+H on a Mac), as in Sheets.
     if (shortcut && !altKey && (code === 'KeyF' || code === 'KeyH')) {
       event.preventDefault();
@@ -1936,13 +2355,13 @@ export class GridView implements GridCommands {
       switch (key.toLowerCase()) {
         case 'z':
           event.preventDefault();
-          if (shiftKey) this.#redo();
-          else this.#undo();
+          if (shiftKey) this.redo();
+          else this.undo();
           return;
         case 'y':
           if (!IS_MAC) {
             event.preventDefault();
-            this.#redo();
+            this.redo();
           }
           return;
         case 'a':
@@ -1973,7 +2392,8 @@ export class GridView implements GridCommands {
         break;
       case 'F2':
         event.preventDefault();
-        this.#beginEdit('edit');
+        if (shiftKey) this.editNote();
+        else this.#beginEdit('edit');
         break;
       case 'Delete':
       case 'Backspace':
@@ -2253,14 +2673,31 @@ export class GridView implements GridCommands {
     this.#hint.position();
   }
 
-  #commitEdit() {
+  /**
+   * Writes the editor's text to its cell. Input a data validation rule rejects isn't written: the
+   * reason shows, and editing carries on (`keepOnReject`) or is cancelled. Returns whether it was
+   * written (or there was nothing to write).
+   */
+  #commitEdit(keepOnReject = false): boolean {
     const { cell } = this.#editor;
-    if (!cell) return;
+    if (!cell) return true;
     const text = this.#editor.text;
+    const model = this.#model;
+    const validation = validationAt(model, cell.row, cell.col);
+    if (validation?.reject) {
+      const input = parseInput(text, model.formatAt(cell.row, cell.col)).value;
+      if (!(input instanceof Formula) && !isValid(model, validation, cell.row, cell.col, input)) {
+        this.#showToast(`There was a problem: ${invalidMessage(validation)}`);
+        this.#mirror.announce(invalidMessage(validation));
+        if (!keepOnReject) this.#cancelEdit();
+        return false;
+      }
+    }
     this.#endEditor();
-    this.#apply(inputEdit(this.#model, cell, text));
+    this.#apply(inputEdit(model, cell, text));
     this.#updateLabel();
     this.#scheduleRender();
+    return true;
   }
 
   #cancelEdit() {
@@ -2539,11 +2976,11 @@ export class GridView implements GridCommands {
     this.#model.apply(edit);
   }
 
-  #undo() {
+  undo() {
     this.#showStep(this.#model.workbook.undo());
   }
 
-  #redo() {
+  redo() {
     this.#showStep(this.#model.workbook.redo());
   }
 

@@ -4,7 +4,7 @@ import { shiftFormula } from './formula/references.ts';
 import { FormulaError, toBoolean } from './formula/values.ts';
 import type { Value } from './formula/values.ts';
 import type { SheetModel } from './model.ts';
-import type { CellRange } from './selection.ts';
+import type { CellPosition, CellRange } from './selection.ts';
 
 /** What a single-colour rule checks, as in Sheets' "Format cells if…" list. */
 export type ConditionType =
@@ -152,7 +152,10 @@ export class ConditionalStyles {
           t < 0.5 ? mixColors(rule.min, rule.mid, t * 2) : mixColors(rule.mid, rule.max, t * 2 - 1),
       };
     }
-    return this.#matches(format, rule, value, row, col) ? rule.style : null;
+    const anchor = { row: format.ranges[0].top, col: format.ranges[0].left };
+    return conditionMet(this.#model, anchor, rule.condition, rule.values, value, row, col)
+      ? rule.style
+      : null;
   }
 
   #extent(format: ConditionalFormat): [number, number] | null {
@@ -172,75 +175,74 @@ export class ConditionalStyles {
     this.#extents.set(format.id, extent);
     return extent;
   }
+}
 
-  #matches(
-    format: ConditionalFormat,
-    rule: ConditionRule,
-    value: Value,
-    row: number,
-    col: number,
-  ): boolean {
-    const operand = (i: number) => this.#operand(format, rule.values[i] ?? '', row, col);
-    const empty = value === null || value === '';
-    switch (rule.condition) {
-      case 'empty':
-        return empty;
-      case 'notEmpty':
-        return !empty;
-      case 'formula': {
-        const result = toBoolean(operand(0));
-        return result === true;
-      }
-    }
-    if (rule.condition.startsWith('text')) {
-      const text = asText(value);
-      const target = asText(operand(0));
-      switch (rule.condition) {
-        case 'textContains':
-          return text.includes(target);
-        case 'textNotContains':
-          return !text.includes(target);
-        case 'textStartsWith':
-          return text.startsWith(target);
-        case 'textEndsWith':
-          return text.endsWith(target);
-        default:
-          return !empty && text === target;
-      }
-    }
-    // Comparisons: numbers numerically; "equal"/"not equal" also compare text.
-    const n = typeof value === 'number' ? value : null;
-    const a = asNumber(operand(0));
-    if (rule.condition === 'equal' || rule.condition === 'notEqual') {
-      const equal =
-        n !== null && a !== null ? n === a : !empty && asText(value) === asText(operand(0));
-      return rule.condition === 'equal' ? equal : !equal;
-    }
-    if (n === null || a === null) return false;
-    switch (rule.condition) {
-      case 'greaterThan':
-        return n > a;
-      case 'greaterOrEqual':
-        return n >= a;
-      case 'lessThan':
-        return n < a;
-      case 'lessOrEqual':
-        return n <= a;
-    }
-    const b = asNumber(operand(1));
-    if (b === null) return false;
-    const between = n >= Math.min(a, b) && n <= Math.max(a, b);
-    return rule.condition === 'between' ? between : !between;
-  }
-
-  /**
-   * A rule value for a cell: literal text, or a formula evaluated with its relative references
-   * moved from the first range's top-left cell to this one (as Sheets' custom formulas work).
-   */
-  #operand(format: ConditionalFormat, text: string, row: number, col: number): Value {
+/**
+ * Whether a cell's value meets a condition (for conditional formatting and data validation).
+ * Values starting with `=` are formulas, whose relative references move from `anchor` (the first
+ * range's top-left cell) to the cell, as Sheets' custom formulas work.
+ */
+export function conditionMet(
+  model: SheetModel,
+  anchor: CellPosition,
+  condition: ConditionType,
+  values: readonly string[],
+  value: Value,
+  row: number,
+  col: number,
+): boolean {
+  const operand = (i: number): Value => {
+    const text = values[i] ?? '';
     if (!text.startsWith('=')) return text;
-    const anchor = format.ranges[0];
-    const formula = new Formula(shiftFormula(text, row - anchor.top, col - anchor.left));
-    return this.#model.workbook.engine.evaluateFormula(this.#model, formula);
+    const formula = new Formula(shiftFormula(text, row - anchor.row, col - anchor.col));
+    return model.workbook.engine.evaluateFormula(model, formula);
+  };
+  const empty = value === null || value === '';
+  switch (condition) {
+    case 'empty':
+      return empty;
+    case 'notEmpty':
+      return !empty;
+    case 'formula':
+      return toBoolean(operand(0)) === true;
   }
+  if (condition.startsWith('text')) {
+    const text = asText(value);
+    const target = asText(operand(0));
+    switch (condition) {
+      case 'textContains':
+        return text.includes(target);
+      case 'textNotContains':
+        return !text.includes(target);
+      case 'textStartsWith':
+        return text.startsWith(target);
+      case 'textEndsWith':
+        return text.endsWith(target);
+      default:
+        return !empty && text === target;
+    }
+  }
+  // Comparisons: numbers numerically; "equal"/"not equal" also compare text.
+  const n = typeof value === 'number' ? value : null;
+  const a = asNumber(operand(0));
+  if (condition === 'equal' || condition === 'notEqual') {
+    const equal =
+      n !== null && a !== null ? n === a : !empty && asText(value) === asText(operand(0));
+    return condition === 'equal' ? equal : !equal;
+  }
+  if (n === null || a === null) return false;
+  switch (condition) {
+    case 'greaterThan':
+      return n > a;
+    case 'greaterOrEqual':
+      return n >= a;
+    case 'lessThan':
+      return n < a;
+    case 'lessOrEqual':
+      return n <= a;
+  }
+  const b = asNumber(operand(1));
+  if (b === null) return false;
+  const between = n >= Math.min(a, b) && n <= Math.max(a, b);
+  return condition === 'between' ? between : !between;
 }

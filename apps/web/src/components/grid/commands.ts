@@ -5,11 +5,19 @@ import type { Border, CellBorders, CellFormat } from './format.ts';
 import { Formula } from './formula/formula.ts';
 import { moveReferences, remapFormula, shiftFormula } from './formula/references.ts';
 import { parseInput } from './input.ts';
-import type { Axis, CellChange, CellInput, Edit, FormatChange, SheetModel } from './model.ts';
+import type {
+  Axis,
+  CellChange,
+  CellInput,
+  Edit,
+  FormatChange,
+  NoteChange,
+  SheetModel,
+} from './model.ts';
 import { generalNumber } from './number-text.ts';
 import { containsCell, intersects, rangeOf, unionRange } from './selection.ts';
 import type { CellPosition, CellRange } from './selection.ts';
-import { lineMap, mapRange } from './structure.ts';
+import { lineMap, mapRange, mapSpan } from './structure.ts';
 import type { StructureChange } from './structure.ts';
 import type { Step } from './workbook.ts';
 
@@ -81,7 +89,8 @@ export class EditBuilder {
       formats.length === 0 &&
       !extra.merges &&
       !extra.hidden &&
-      !extra.sizes
+      !extra.sizes &&
+      !extra.notes?.length
     ) {
       return null;
     }
@@ -445,7 +454,13 @@ export function structureEdits(
       if (size !== undefined) sizes.push({ axis, index, before: size, after: undefined });
       if (sheet.isHidden(axis, index)) hidden.push({ axis, index, before: true, after: false });
     }
-    cleared = builder.build({ sizes, hidden }) ?? undefined;
+    const notes = [...sheet.notesIn(lines)].map(([row, col, note]) => ({
+      row,
+      col,
+      before: note,
+      after: undefined,
+    }));
+    cleared = builder.build({ sizes, hidden, notes }) ?? undefined;
   }
 
   for (const target of sheet.workbook.sheets) {
@@ -497,6 +512,20 @@ export function structureEdits(
         },
       ];
     });
+    const validations = sheet.validations.flatMap((validation) => {
+      const ranges = validation.ranges.flatMap((range) => mapRange(range, axis, map) ?? []);
+      return ranges.length > 0 ? [{ ...validation, ranges }] : [];
+    });
+    // Charts keep their data (what survives of it) and stay by their cell.
+    const charts = sheet.charts.flatMap((chart) => {
+      const range = mapRange(chart.range, axis, map);
+      if (!range) return [];
+      const at = axis === 'rows' ? chart.anchor.row : chart.anchor.col;
+      const moved = mapSpan(map, at, at)?.[0] ?? map(at - 1) ?? at;
+      const anchor =
+        axis === 'rows' ? { ...chart.anchor, row: moved } : { ...chart.anchor, col: moved };
+      return [{ ...chart, range, anchor }];
+    });
     const frozenBefore: [number, number] = [sheet.frozenRows, sheet.frozenColumns];
     const frozen = axis === 'rows' ? sheet.frozenRows : sheet.frozenColumns;
     const frozenAfter =
@@ -531,6 +560,8 @@ export function structureEdits(
         cells,
         merges: { before: [...sheet.merges], after: merges },
         conditionalFormats: { before: [...sheet.conditionalFormats], after: conditionalFormats },
+        validations: { before: [...sheet.validations], after: validations },
+        charts: { before: [...sheet.charts], after: charts },
         frozen: {
           before: frozenBefore,
           after: axis === 'rows' ? [frozenAfter, frozenBefore[1]] : [frozenBefore[0], frozenAfter],
@@ -610,8 +641,22 @@ export function moveCellsEdits(
     }
     return intersects(merge, target) ? [] : [merge];
   });
+  // Notes move with their cells.
+  const notes = new Map<string, NoteChange>();
+  const note = (row: number, col: number, after: string | undefined) =>
+    notes.set(`${row}:${col}`, {
+      row,
+      col,
+      before: notes.get(`${row}:${col}`)?.before ?? sheet.noteAt(row, col),
+      after,
+    });
+  const moving = [...sheet.notesIn(source)];
+  for (const [row, col] of moving) note(row, col, undefined);
+  for (const [row, col] of sheet.notesIn(target)) note(row, col, undefined);
+  for (const [row, col, text] of moving) note(row + dRow, col + dCol, text);
   const edit = builder.build({
     merges: { before: [...sheet.merges], after: merges },
+    notes: [...notes.values()].filter((change) => change.before !== change.after),
     range: target,
   });
   return edit ? [{ sheet, edit }, ...edits] : edits;

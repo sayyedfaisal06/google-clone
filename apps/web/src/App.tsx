@@ -1,7 +1,9 @@
 import { useId, useSyncExternalStore } from 'react';
 
 import styles from './App.module.css';
+import { ChartEditorPanel } from './components/ChartEditorPanel.tsx';
 import { ConditionalFormatPanel } from './components/ConditionalFormatPanel.tsx';
+import { DataValidationPanel } from './components/DataValidationPanel.tsx';
 import { FindReplace } from './components/FindReplace.tsx';
 import { NamedRangesPanel } from './components/NamedRangesPanel.tsx';
 import { FormulaBar } from './components/FormulaBar.tsx';
@@ -29,6 +31,10 @@ function App() {
           <ConditionalFormatPanel key={activeSheet.id} sheet={activeSheet} />
         )}
         {panel === 'named-ranges' && <NamedRangesPanel />}
+        {panel === 'chart' && <ChartEditorPanel key={activeSheet.id} sheet={activeSheet} />}
+        {panel === 'data-validation' && (
+          <DataValidationPanel key={activeSheet.id} sheet={activeSheet} />
+        )}
       </div>
       <SheetTabs
         sheets={sheets}

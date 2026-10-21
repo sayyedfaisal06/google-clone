@@ -118,6 +118,33 @@ export class Workbook {
     return sheet;
   }
 
+  /**
+   * Adds sheets with contents (from an imported file) after the others, as one undoable step, and
+   * shows the first. Names already taken get a number: "Data (2)".
+   */
+  addSheets(
+    entries: { name: string; rows: number; columns: number; content: Edit }[],
+  ): SheetModel[] {
+    const taken = new Set(this.#sheets.map((sheet) => sheet.name.toLowerCase()));
+    const created = entries.map(({ name, rows, columns, content }) => {
+      let unique = name.trim() || 'Sheet';
+      for (let n = 2; taken.has(unique.toLowerCase()); n++) unique = `${name} (${n})`;
+      taken.add(unique.toLowerCase());
+      const sheet = this.#createSheet(unique);
+      sheet.ensureSize(rows, columns);
+      sheet.write(content, 'after');
+      return sheet;
+    });
+    if (created.length > 0) {
+      this.#apply({
+        edits: [],
+        sheets: { before: this.#sheets, after: [...this.#sheets, ...created] },
+        show: { before: this.activeSheet, after: created[0] },
+      });
+    }
+    return created;
+  }
+
   /** Adds a copy of `sheet` ("Copy of …") right after it and shows it. */
   duplicateSheet(sheet: SheetModel): SheetModel {
     let name = `Copy of ${sheet.name}`;

@@ -73,13 +73,7 @@ export class FunctionSuggestions {
   /** Keeps the list under the editor, or above it if there's no room below. */
   position() {
     if (!this.isOpen) return;
-    const editor = this.#editor;
-    const list = this.#list;
-    const below = editor.offsetTop + editor.offsetHeight;
-    const room = (list.offsetParent as HTMLElement | null)?.clientHeight ?? Infinity;
-    const fitsAbove = editor.offsetTop >= list.offsetHeight;
-    list.style.left = `${editor.offsetLeft}px`;
-    list.style.top = `${below + list.offsetHeight > room && fitsAbove ? editor.offsetTop - list.offsetHeight : below}px`;
+    place(this.#editor, this.#list);
   }
 
   hide() {
@@ -158,13 +152,7 @@ export class FunctionHint {
   /** Under the editor, or above it if there's no room below. */
   position() {
     if (this.#hint.hidden) return;
-    const editor = this.#editor;
-    const hint = this.#hint;
-    const below = editor.offsetTop + editor.offsetHeight;
-    const room = (hint.offsetParent as HTMLElement | null)?.clientHeight ?? Infinity;
-    const fitsAbove = editor.offsetTop >= hint.offsetHeight;
-    hint.style.left = `${editor.offsetLeft}px`;
-    hint.style.top = `${below + hint.offsetHeight > room && fitsAbove ? editor.offsetTop - hint.offsetHeight : below}px`;
+    place(this.#editor, this.#hint);
   }
 
   hide() {
@@ -177,4 +165,20 @@ export class FunctionHint {
     this.hide();
     this.#hint.remove();
   }
+}
+
+/**
+ * Puts `popup` under the editor, or above it if there's no room below, measured on screen (the
+ * editor may be scaled by the grid's zoom).
+ */
+function place(editor: HTMLElement, popup: HTMLElement) {
+  const container = popup.offsetParent as HTMLElement | null;
+  if (!container) return;
+  const box = editor.getBoundingClientRect();
+  const origin = container.getBoundingClientRect();
+  const top = box.top - origin.top;
+  const below = box.bottom - origin.top;
+  const fitsBelow = below + popup.offsetHeight <= container.clientHeight;
+  popup.style.left = `${box.left - origin.left}px`;
+  popup.style.top = `${fitsBelow || top < popup.offsetHeight ? below : top - popup.offsetHeight}px`;
 }

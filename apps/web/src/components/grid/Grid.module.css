@@ -330,6 +330,132 @@
   }
 }
 
+/* Charts over the cells, clipped to them (not the headers); positioned by ChartLayer. */
+.charts {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.chartsContent {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.chart {
+  position: absolute;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  cursor: move;
+  pointer-events: auto;
+
+  &[data-selected],
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+  }
+}
+
+.chartHandle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  display: none;
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--color-accent);
+  background: var(--color-bg);
+  cursor: nwse-resize;
+
+  [data-selected] > & {
+    display: block;
+  }
+}
+
+/* A data-validation dropdown's options. */
+.dropdown {
+  position: absolute;
+  z-index: 6;
+  min-width: 140px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+
+.dropdownOption {
+  padding: var(--space-1) var(--space-3);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+
+  &:hover,
+  &[data-active] {
+    background: var(--color-bg-muted);
+  }
+
+  &[aria-selected='true'] {
+    font-weight: var(--weight-semibold);
+  }
+}
+
+.dropdownEmpty {
+  padding: var(--space-1) var(--space-3);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+/* A short message at the bottom of the grid (e.g. rejected input). */
+.toast {
+  position: absolute;
+  bottom: var(--space-4);
+  left: 50%;
+  z-index: 7;
+  max-width: 80%;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-text);
+  color: var(--color-bg);
+  font-size: var(--text-sm);
+  transform: translateX(-50%);
+  box-shadow: var(--shadow-lg);
+}
+
+/* A cell's note (hover, or Shift+F2 to edit). */
+.note {
+  position: absolute;
+  z-index: 6;
+  width: 220px;
+  min-height: 60px;
+  max-height: 200px;
+  overflow: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  box-shadow: var(--shadow-md);
+}
+
+.noteInput {
+  width: 100%;
+  min-height: 80px;
+  border: 0;
+  resize: vertical;
+  font: inherit;
+  outline: none;
+}
+
 /* The function argument hint under the cell editor. */
 .hint {
   position: absolute;

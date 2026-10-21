@@ -1,13 +1,16 @@
 import { addressRange, parseAddress } from './address.ts';
 import { inputEdit } from './commands.ts';
+import type { SheetChart } from './chart-data.ts';
 import type { BorderTarget } from './commands.ts';
 import type { ConditionalFormat } from './conditional.ts';
 import { findMatches, replaceInCell } from './find.ts';
 import type { FindMatch, FindOptions } from './find.ts';
+import { printSheet } from './print.ts';
 import type { Border, CellFormat, FormatType } from './format.ts';
-import type { SheetModel } from './model.ts';
+import type { Axis, SheetModel } from './model.ts';
 import type { Direction } from './navigation.ts';
 import type { CellPosition, CellRange } from './selection.ts';
+import type { Validation } from './validation.ts';
 import type { Step, Workbook } from './workbook.ts';
 
 /**
@@ -24,7 +27,7 @@ export interface FormulaSession {
 }
 
 /** Side panels that can be open next to the grid. */
-export type Panel = 'conditional-formatting' | 'named-ranges';
+export type Panel = 'conditional-formatting' | 'named-ranges' | 'data-validation' | 'chart';
 
 /** What the toolbar and formula bar show for the current selection. */
 export interface ToolbarState {
@@ -50,6 +53,8 @@ export interface ToolbarState {
   finder: 'find' | 'replace' | null;
   /** A formula being typed for a cell on another sheet (see FormulaSession). */
   session: { text: string; caret: number } | null;
+  /** View zoom, 1 = 100%. */
+  zoom: number;
 }
 
 /** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
@@ -57,7 +62,7 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 
 /** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
-  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder' | 'session'>;
+  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder' | 'session' | 'zoom'>;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
   /** Sets format properties on the selection; `undefined` values reset them. */
@@ -66,6 +71,21 @@ export interface GridCommands {
   clearFormatting(): void;
   setConditionalFormats(formats: ConditionalFormat[]): void;
   toggleFilter(): void;
+  undo(): void;
+  redo(): void;
+  editNote(): void;
+  deleteNote(): void;
+  insertCheckbox(): void;
+  insertDropdown(): void;
+  setValidations(validations: Validation[]): void;
+  insertChart(): void;
+  setChart(chart: SheetChart): void;
+  removeChart(id: number): void;
+  /** Shows a short message in the grid. */
+  showMessage(message: string): void;
+  insertLines(axis: Axis, after: boolean): void;
+  /** Sorts by the active cell's column: the selected range, or the whole sheet. */
+  sortBy(ascending: boolean, wholeSheet: boolean): void;
   toggleMerge(): void;
   /** Selects a range (growing the sheet if needed) and scrolls it into view. */
   select(range: CellRange): void;
@@ -91,6 +111,7 @@ const INACTIVE: ToolbarState = {
   panel: null,
   finder: null,
   session: null,
+  zoom: 1,
 };
 
 /**
@@ -104,6 +125,9 @@ export class GridController {
   #panel: Panel | null = null;
   #finder: ToolbarState['finder'] = null;
   #session: FormulaSession | null = null;
+  #zoom = 1;
+  /** The chart the chart editor panel edits. */
+  #chartId: number | null = null;
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
   readonly #listeners = new Set<() => void>();
@@ -130,7 +154,7 @@ export class GridController {
   /** Re-reads the grid's state; listeners are notified only if it changed. */
   refresh() {
     const session = this.#session && { text: this.#session.text, caret: this.#session.caret };
-    const shared = { panel: this.#panel, finder: this.#finder, session };
+    const shared = { panel: this.#panel, finder: this.#finder, session, zoom: this.#zoom };
     const next: ToolbarState = this.#grid
       ? { active: true, ...this.#grid.toolbarState(), ...shared }
       : { ...INACTIVE, ...shared };
@@ -187,6 +211,82 @@ export class GridController {
     this.#grid?.focus();
   }
 
+  undo() {
+    this.#grid?.undo();
+    this.#grid?.focus();
+  }
+
+  /** Insert > Note: opens the active cell's note to write in. */
+  editNote() {
+    this.#grid?.editNote();
+  }
+
+  deleteNote() {
+    this.#grid?.deleteNote();
+    this.#grid?.focus();
+  }
+
+  insertCheckbox() {
+    this.#grid?.insertCheckbox();
+    this.#grid?.focus();
+  }
+
+  /** Insert > Dropdown: adds one to the selection and opens the rules to edit its options. */
+  insertDropdown() {
+    this.#grid?.insertDropdown();
+    this.openPanel('data-validation');
+  }
+
+  setValidations(validations: Validation[]) {
+    this.#grid?.setValidations(validations);
+  }
+
+  insertChart() {
+    this.#grid?.insertChart();
+  }
+
+  /** File > Print: the shown sheet. */
+  print() {
+    printSheet(this.#workbook.activeSheet);
+  }
+
+  showMessage(message: string) {
+    this.#grid?.showMessage(message);
+  }
+
+  get chartId(): number | null {
+    return this.#chartId;
+  }
+
+  openChartEditor(id: number) {
+    this.#chartId = id;
+    this.openPanel('chart');
+  }
+
+  setChart(chart: SheetChart) {
+    this.#grid?.setChart(chart);
+  }
+
+  removeChart(id: number) {
+    this.#grid?.removeChart(id);
+    this.closePanel();
+  }
+
+  redo() {
+    this.#grid?.redo();
+    this.#grid?.focus();
+  }
+
+  insertLines(axis: Axis, after: boolean) {
+    this.#grid?.insertLines(axis, after);
+    this.#grid?.focus();
+  }
+
+  sortBy(ascending: boolean, wholeSheet: boolean) {
+    this.#grid?.sortBy(ascending, wholeSheet);
+    this.#grid?.focus();
+  }
+
   openPanel(panel: Panel) {
     this.#panel = panel;
     this.refresh();
@@ -194,6 +294,17 @@ export class GridController {
 
   closePanel() {
     this.#panel = null;
+    this.refresh();
+    this.#grid?.focus();
+  }
+
+  /** View zoom (1 = 100%), as View > Zoom in Sheets. */
+  get zoom(): number {
+    return this.#zoom;
+  }
+
+  setZoom(zoom: number) {
+    this.#zoom = Math.min(4, Math.max(0.25, zoom));
     this.refresh();
     this.#grid?.focus();
   }
