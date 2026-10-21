@@ -2,6 +2,7 @@ import { addressRange, parseAddress } from './address.ts';
 import type { BorderTarget } from './commands.ts';
 import type { ConditionalFormat } from './conditional.ts';
 import type { Border, CellFormat, FormatType } from './format.ts';
+import type { SheetModel } from './model.ts';
 import type { Direction } from './navigation.ts';
 import type { CellRange } from './selection.ts';
 import type { Workbook } from './workbook.ts';
@@ -179,20 +180,27 @@ export class GridController {
       this.#grid?.focus();
       return true;
     }
-    if (address.kind === 'cells')
+    if (address.kind === 'cells') {
       sheet.ensureSize(address.range.bottom + 1, address.range.right + 1);
-    const range = addressRange(address, sheet.rowCount, sheet.columnCount);
-    const corner = { row: range.top, col: range.left };
-    sheet.viewState = {
-      scrollLeft: 0,
-      scrollTop: 0,
-      ...sheet.viewState,
-      selection: { ranges: [range], active: corner, anchor: corner },
-      reveal: true,
-    };
-    this.#focusOnAttach = true;
-    workbook.setActiveSheet(sheet.id);
+    }
+    this.showSheet(sheet, addressRange(address, sheet.rowCount, sheet.columnCount));
     return true;
+  }
+
+  /** Shows another sheet, with `range` selected and scrolled into view if given. */
+  showSheet(sheet: SheetModel, range?: CellRange) {
+    if (range) {
+      const corner = { row: range.top, col: range.left };
+      sheet.viewState = {
+        scrollLeft: 0,
+        scrollTop: 0,
+        ...sheet.viewState,
+        selection: { ranges: [range], active: corner, anchor: corner },
+        reveal: true,
+      };
+    }
+    this.#focusOnAttach = true;
+    this.#workbook.setActiveSheet(sheet.id);
   }
 
   editFromBar(text: string) {

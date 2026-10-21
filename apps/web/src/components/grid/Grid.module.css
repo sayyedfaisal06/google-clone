@@ -78,6 +78,11 @@
   border: 2px dashed var(--ref);
 }
 
+/* Where dragged cells will land. */
+.move {
+  border: 2px solid var(--color-text-subtle);
+}
+
 /* Where a fill-handle drag will fill. */
 .fill {
   border: 1px dashed var(--color-text-subtle);

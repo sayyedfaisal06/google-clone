@@ -3,11 +3,14 @@ import { fillLine } from './fill.ts';
 import { compactFormat, DECIMAL_FORMATS, decimalsOf } from './format.ts';
 import type { Border, CellBorders, CellFormat } from './format.ts';
 import { Formula } from './formula/formula.ts';
-import { shiftFormula } from './formula/references.ts';
-import type { CellChange, CellInput, Edit, FormatChange, SheetModel } from './model.ts';
+import { moveReferences, remapFormula, shiftFormula } from './formula/references.ts';
+import type { Axis, CellChange, CellInput, Edit, FormatChange, SheetModel } from './model.ts';
 import { generalNumber } from './number-text.ts';
 import { containsCell, intersects, unionRange } from './selection.ts';
 import type { CellPosition, CellRange } from './selection.ts';
+import { lineMap, mapRange } from './structure.ts';
+import type { StructureChange } from './structure.ts';
+import type { Step } from './workbook.ts';
 
 /*
  * Builders for undoable edits. Each takes the sheet as it is and returns the Edit to apply (or
@@ -366,13 +369,209 @@ export function unmergeEdit(model: SheetModel, ranges: readonly CellRange[]): Ed
   return { merges: { before: [...model.merges], after: merges } };
 }
 
-export function hideRowsEdit(model: SheetModel, rows: number[], hidden: boolean): Edit | null {
-  const changes = rows
-    .filter((row) => model.isRowHidden(row) !== hidden)
-    .map((row) => ({ row, before: !hidden, after: hidden }));
+export function hideLinesEdit(
+  model: SheetModel,
+  axis: Axis,
+  lines: number[],
+  hidden: boolean,
+): Edit | null {
+  const changes = lines
+    .filter((index) => model.isHidden(axis, index) !== hidden)
+    .map((index) => ({ axis, index, before: !hidden, after: hidden }));
   return changes.length > 0 ? { hidden: changes } : null;
+}
+
+export function hideRowsEdit(model: SheetModel, rows: number[], hidden: boolean): Edit | null {
+  return hideLinesEdit(model, 'rows', rows, hidden);
 }
 
 function range(from: number, to: number): number[] {
   return Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i);
+}
+
+/**
+ * The workbook step for inserting, deleting or moving rows or columns of `sheet`: the lines'
+ * contents, sizes and hidden flags move (deleted ones are kept for undo), and so do merges,
+ * conditional formatting and frozen lines, and every formula in the workbook that refers to them.
+ * `select` is what to select afterwards (and when the step is undone or redone).
+ */
+export function structureEdits(
+  sheet: SheetModel,
+  change: StructureChange,
+  select?: CellRange,
+): Step['edits'] {
+  const { axis } = change;
+  const map = lineMap(change);
+  const edits: Step['edits'] = [];
+  const along = (row: number, col: number) => (axis === 'rows' ? row : col);
+
+  // What deleted lines hold, to restore on undo.
+  let cleared: Edit | undefined;
+  if (change.kind === 'delete') {
+    const last = change.index + change.count - 1;
+    const lines: CellRange =
+      axis === 'rows'
+        ? { top: change.index, bottom: last, left: 0, right: sheet.columnCount - 1 }
+        : { top: 0, bottom: sheet.rowCount - 1, left: change.index, right: last };
+    const builder = new EditBuilder(sheet);
+    for (const [row, col] of sheet.cellsIn(lines)) builder.setInput(row, col, null);
+    for (const [row, col] of sheet.formatsIn(lines)) builder.setFormat(row, col, undefined);
+    const sizes = [];
+    const hidden = [];
+    for (let index = change.index; index <= last; index++) {
+      const size = sheet.sizeOverride(axis, index);
+      if (size !== undefined) sizes.push({ axis, index, before: size, after: undefined });
+      if (sheet.isHidden(axis, index)) hidden.push({ axis, index, before: true, after: false });
+    }
+    cleared = builder.build({ sizes, hidden }) ?? undefined;
+  }
+
+  for (const target of sheet.workbook.sheets) {
+    const cells = [];
+    for (const [row, col, input] of target.allCells()) {
+      if (!(input instanceof Formula)) continue;
+      const moved = target === sheet ? map(along(row, col)) : along(row, col);
+      if (moved === null) continue;
+      const text = remapFormula(input.text, target.name, sheet.name, axis, map);
+      if (text === input.text) continue;
+      const [r, c] =
+        target === sheet && axis === 'rows'
+          ? [moved, col]
+          : target === sheet
+            ? [row, moved]
+            : [row, col];
+      cells.push({ row: r, col: c, before: input, after: new Formula(text) });
+    }
+    if (target !== sheet) {
+      if (cells.length > 0) edits.push({ sheet: target, edit: { cells } });
+      continue;
+    }
+
+    const size = (range: CellRange) =>
+      axis === 'rows' ? range.bottom - range.top : range.right - range.left;
+    const merges = sheet.merges.flatMap((merge) => {
+      const mapped = mapRange(merge, axis, map);
+      // A merge stays whole: one split by a move, or reduced to a single cell, goes.
+      if (!mapped || (change.kind === 'move' && size(mapped) !== size(merge))) return [];
+      return mapped.top === mapped.bottom && mapped.left === mapped.right ? [] : [mapped];
+    });
+    const conditionalFormats = sheet.conditionalFormats.flatMap((format) => {
+      const ranges = format.ranges.flatMap((range) => mapRange(range, axis, map) ?? []);
+      if (ranges.length === 0) return [];
+      const { rule } = format;
+      return [
+        {
+          ...format,
+          ranges,
+          rule:
+            rule.kind === 'condition'
+              ? {
+                  ...rule,
+                  values: rule.values.map((v) =>
+                    remapFormula(v, sheet.name, sheet.name, axis, map),
+                  ),
+                }
+              : rule,
+        },
+      ];
+    });
+    const frozenBefore: [number, number] = [sheet.frozenRows, sheet.frozenColumns];
+    const frozen = axis === 'rows' ? sheet.frozenRows : sheet.frozenColumns;
+    const frozenAfter =
+      change.kind === 'insert' && change.index < frozen
+        ? frozen + change.count
+        : change.kind === 'delete'
+          ? frozen - Math.max(0, Math.min(frozen, change.index + change.count) - change.index)
+          : frozen;
+    edits.unshift({
+      sheet,
+      edit: {
+        structure: { ...change, cleared },
+        cells,
+        merges: { before: [...sheet.merges], after: merges },
+        conditionalFormats: { before: [...sheet.conditionalFormats], after: conditionalFormats },
+        frozen: {
+          before: frozenBefore,
+          after: axis === 'rows' ? [frozenAfter, frozenBefore[1]] : [frozenBefore[0], frozenAfter],
+        },
+        range: select,
+      },
+    });
+  }
+  return edits;
+}
+
+/**
+ * The workbook step for dragging the cells `source` so their top-left lands on `to`: their contents
+ * and formats move (formulas unchanged, as with cut and paste), the cells left behind are cleared,
+ * merges inside move with them, and references to the moved cells anywhere follow them.
+ */
+export function moveCellsEdits(
+  sheet: SheetModel,
+  source: CellRange,
+  to: CellPosition,
+): Step['edits'] {
+  const dRow = to.row - source.top;
+  const dCol = to.col - source.left;
+  const target = {
+    top: to.row,
+    left: to.col,
+    bottom: source.bottom + dRow,
+    right: source.right + dCol,
+  };
+  const rewrite = (input: CellInput | null, own: SheetModel) =>
+    input instanceof Formula
+      ? new Formula(moveReferences(input.text, own.name, sheet.name, source, dRow, dCol))
+      : input;
+  const edits: Step['edits'] = [];
+  for (const other of sheet.workbook.sheets) {
+    if (other === sheet) continue;
+    const cells = [];
+    for (const [row, col, input] of other.allCells()) {
+      const after = rewrite(input, other);
+      if (!sameInput(input, after)) cells.push({ row, col, before: input, after });
+    }
+    if (cells.length > 0) edits.push({ sheet: other, edit: { cells } });
+  }
+
+  const builder = new EditBuilder(sheet);
+  // Formulas elsewhere on the sheet that refer to the moved cells.
+  for (const [row, col, input] of sheet.allCells()) {
+    const cell = { row, col };
+    if (containsCell(source, cell) || containsCell(target, cell)) continue;
+    const after = rewrite(input, sheet);
+    if (!sameInput(input, after)) builder.setInput(row, col, after);
+  }
+  // Leave the source empty, then write the moved cells (which may overlap it).
+  for (const [row, col] of sheet.cellsIn(source)) builder.setInput(row, col, null);
+  for (const [row, col] of sheet.formatsIn(source)) builder.setFormat(row, col, undefined);
+  for (let row = source.top; row <= source.bottom; row++) {
+    for (let col = source.left; col <= source.right; col++) {
+      builder.setInput(row + dRow, col + dCol, rewrite(sheet.getInput(row, col), sheet));
+      builder.setFormat(row + dRow, col + dCol, sheet.formatAt(row, col));
+    }
+  }
+  const merges = sheet.merges.flatMap((merge) => {
+    const inside =
+      merge.top >= source.top &&
+      merge.bottom <= source.bottom &&
+      merge.left >= source.left &&
+      merge.right <= source.right;
+    if (inside) {
+      return [
+        {
+          top: merge.top + dRow,
+          bottom: merge.bottom + dRow,
+          left: merge.left + dCol,
+          right: merge.right + dCol,
+        },
+      ];
+    }
+    return intersects(merge, target) ? [] : [merge];
+  });
+  const edit = builder.build({
+    merges: { before: [...sheet.merges], after: merges },
+    range: target,
+  });
+  return edit ? [{ sheet, edit }, ...edits] : edits;
 }

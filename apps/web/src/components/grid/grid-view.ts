@@ -11,9 +11,11 @@ import {
   fillDownTarget,
   fillEdit,
   formatEdit,
-  hideRowsEdit,
+  hideLinesEdit,
   mergeEdit,
+  moveCellsEdits,
   pasteEdit,
+  structureEdits,
   styleEdit,
   unmergeEdit,
 } from './commands.ts';
@@ -80,9 +82,11 @@ import {
   withCurrentRange,
 } from './selection.ts';
 import type { CellPosition, CellRange, Selection } from './selection.ts';
+import type { StructureChange } from './structure.ts';
 import { FunctionSuggestions } from './suggestions.ts';
 import { cellFont, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
+import type { Step } from './workbook.ts';
 
 // Platform is decided from the user agent, as Sheets does.
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -155,6 +159,21 @@ type Drag =
   | { kind: 'fill'; source: CellRange; target: CellRange | null }
   /** Dragging a touch selection handle; `fixed` is the opposite corner. */
   | { kind: 'handle'; fixed: CellPosition }
+  /**
+   * Dragging selected rows/columns by their header; they'd move to start at `to`. `index` is the
+   * header pressed, which a click without dragging selects on its own.
+   */
+  | {
+      kind: 'lines';
+      axis: Axis;
+      from: number;
+      count: number;
+      to: number;
+      index: number;
+      dragged: boolean;
+    }
+  /** Dragging the selection by its border; `grab` is the cell taken, relative to its top-left. */
+  | { kind: 'move'; source: CellRange; grab: CellPosition; target: CellRange }
   /** Pointing at cells while typing a formula: their reference is `text[start, end)`. */
   | { kind: 'reference'; start: number; end: number; anchor: CellPosition };
 
@@ -436,23 +455,95 @@ export class GridView implements GridCommands {
   }
 
   hideRows() {
-    const rows = this.#selectedRows();
-    const visible = this.#model.rowCount - this.#model.hiddenRows.size;
-    if (rows.filter((row) => !this.#model.isRowHidden(row)).length >= visible) return;
-    this.#apply(hideRowsEdit(this.#model, rows, true));
+    this.hideLines('rows');
   }
 
-  /** Unhides hidden rows in the selection, or if there are none, the hidden rows next to it. */
   unhideRows() {
+    this.unhideLines('rows');
+  }
+
+  /** Hides the selected rows/columns (never all of them). */
+  hideLines(axis: Axis) {
     const model = this.#model;
-    const rows = this.#selectedRows();
-    let hidden = rows.filter((row) => model.isRowHidden(row));
+    const lines = this.#selectedLines(axis);
+    const total = axis === 'rows' ? model.rowCount : model.columnCount;
+    const visible = total - (axis === 'rows' ? model.hiddenRows : model.hiddenColumns).size;
+    if (lines.filter((line) => !model.isHidden(axis, line)).length >= visible) return;
+    this.#apply(hideLinesEdit(model, axis, lines, true));
+    // The selection moves to the next line still showing (or the one before).
+    const last = lines[lines.length - 1];
+    let next = last + 1;
+    while (next < total && model.isHidden(axis, next)) next++;
+    if (next >= total) for (next = lines[0] - 1; next > 0 && model.isHidden(axis, next); next--);
+    const range = currentRange(this.#selection);
+    if (this.#isWholeLines(range, axis)) {
+      this.#selectLineByPointer(axis, next, false, false, this.#layout());
+    } else {
+      const { active } = this.#selection;
+      this.#selectCell(
+        axis === 'rows' ? { row: next, col: active.col } : { row: active.row, col: next },
+      );
+    }
+  }
+
+  /** Unhides hidden rows/columns in the selection, or if there are none, the ones next to it. */
+  unhideLines(axis: Axis) {
+    const model = this.#model;
+    const lines = this.#selectedLines(axis);
+    let hidden = lines.filter((line) => model.isHidden(axis, line));
     if (hidden.length === 0) {
-      for (let row = rows[0] - 1; row >= 0 && model.isRowHidden(row); row--) hidden.push(row);
-      for (let row = rows[rows.length - 1] + 1; model.isRowHidden(row); row++) hidden.push(row);
+      for (let i = lines[0] - 1; i >= 0 && model.isHidden(axis, i); i--) hidden.push(i);
+      for (let i = lines[lines.length - 1] + 1; model.isHidden(axis, i); i++) hidden.push(i);
     }
     hidden = [...new Set(hidden)];
-    this.#apply(hideRowsEdit(model, hidden, false));
+    this.#apply(hideLinesEdit(model, axis, hidden, false));
+  }
+
+  /** Inserts as many rows/columns as the current range spans, before or after it (as Sheets). */
+  insertLines(axis: Axis, after: boolean) {
+    const range = currentRange(this.#selection);
+    const [start, end] = axis === 'rows' ? [range.top, range.bottom] : [range.left, range.right];
+    const count = end - start + 1;
+    const index = after ? end + 1 : start;
+    this.#changeStructure(
+      { kind: 'insert', axis, index, count },
+      this.#lineRange(axis, index, index + count - 1),
+    );
+  }
+
+  /** Deletes the rows/columns the current range spans (never all of them). */
+  deleteLines(axis: Axis) {
+    const model = this.#model;
+    const range = currentRange(this.#selection);
+    const [start, end] = axis === 'rows' ? [range.top, range.bottom] : [range.left, range.right];
+    const total = axis === 'rows' ? model.rowCount : model.columnCount;
+    if (end - start + 1 >= total) return;
+    this.#changeStructure({ kind: 'delete', axis, index: start, count: end - start + 1 });
+  }
+
+  /** Moves rows/columns `[from, from + count)` so that they start at `to`. */
+  moveLines(axis: Axis, from: number, count: number, to: number) {
+    if (to === from) return;
+    this.#changeStructure(
+      { kind: 'move', axis, from, count, to },
+      this.#lineRange(axis, to, to + count - 1),
+    );
+  }
+
+  #changeStructure(change: StructureChange, select?: CellRange) {
+    this.#commitEdit();
+    this.#clip = null;
+    this.#model.workbook.apply(structureEdits(this.#model, change, select));
+    if (select) this.#selectRange(select);
+    else this.#clampSelection();
+  }
+
+  /** After rows/columns go, keeps the selection on the sheet. */
+  #clampSelection() {
+    const model = this.#model;
+    const fits = (r: CellRange) => r.bottom < model.rowCount && r.right < model.columnCount;
+    if (this.#selection.ranges.every(fits)) return;
+    this.#selectCell(clampCell(this.#selection.active, this.#navContext()));
   }
 
   focus() {
@@ -548,6 +639,7 @@ export class GridView implements GridCommands {
       display: this.#display,
       merges: model.merges,
       hiddenRows: model.hiddenRows,
+      hiddenColumns: model.hiddenColumns,
       editing: this.#editor.cell,
       selection: this.#selection,
       theme: this.#theme,
@@ -561,6 +653,8 @@ export class GridView implements GridCommands {
       activeRange: this.#activeRange(),
       copyRange: this.#clip?.visible ? this.#clip.range : null,
       fillRange: drag?.kind === 'fill' ? drag.target : null,
+      moveRange:
+        drag?.kind === 'move' && !rangesEqual(drag.target, drag.source) ? drag.target : null,
       references: this.#overlayReferences(),
     });
     this.#controls.update(
@@ -746,15 +840,14 @@ export class GridView implements GridCommands {
       : range.left === 0 && range.right === model.columnCount - 1;
   }
 
-  /** Every row covered by the selection, in order. */
-  #selectedRows(): number[] {
-    const rows = new Set<number>();
+  /** Every row (or column) covered by the selection, in order. */
+  #selectedLines(axis: Axis): number[] {
+    const lines = new Set<number>();
     for (const range of this.#selection.ranges) {
-      for (let row = range.top; row <= range.bottom && rows.size < MAX_RESIZE_LINES; row++) {
-        rows.add(row);
-      }
+      const [start, end] = axis === 'rows' ? [range.top, range.bottom] : [range.left, range.right];
+      for (let i = start; i <= end && lines.size < MAX_RESIZE_LINES; i++) lines.add(i);
     }
-    return [...rows].sort((a, b) => a - b);
+    return [...lines].sort((a, b) => a - b);
   }
 
   #crossesFreeze(range: CellRange): boolean {
@@ -772,6 +865,7 @@ export class GridView implements GridCommands {
       columnCount: model.columnCount,
       isEmpty: (row, col) => model.isEmpty(row, col),
       isHidden: (row) => model.isRowHidden(row),
+      isColumnHidden: (col) => model.isColumnHidden(col),
       mergeAt: (row, col) => model.mergeAt(row, col),
     };
   }
@@ -868,6 +962,18 @@ export class GridView implements GridCommands {
         size,
       };
       this.#overlays.showResizeLine(resize.axis, edge + size, layout);
+      this.#elements.scroller.setPointerCapture(event.pointerId);
+      return;
+    }
+
+    const plain = !event.shiftKey && !event.ctrlKey && !event.metaKey;
+    const grab = plain
+      ? (this.#lineDragAt(layout, point) ?? this.#moveDragAt(layout, point))
+      : null;
+    if (grab) {
+      this.#drag = grab;
+      this.#pointer = point;
+      this.#elements.scroller.style.cursor = 'grabbing';
       this.#elements.scroller.setPointerCapture(event.pointerId);
       return;
     }
@@ -1001,6 +1107,10 @@ export class GridView implements GridCommands {
       case 'reference':
         this.#pointAt(this.#cellAtClamped(point));
         break;
+      case 'lines':
+      case 'move':
+        this.#dragGrabbedTo(point);
+        break;
     }
     if (!this.#autoScrollFrame && this.#autoScrollDelta(point)) {
       this.#autoScrollFrame = requestAnimationFrame(this.#autoScroll);
@@ -1030,6 +1140,14 @@ export class GridView implements GridCommands {
     if (drag.kind === 'resize') {
       this.#overlays.hideResizeLine();
       if (drag.size !== drag.startSize) this.#resizeLines(drag.axis, drag.index, () => drag.size);
+    } else if (drag.kind === 'lines') {
+      this.#overlays.hideResizeLine();
+      this.#elements.scroller.style.cursor = '';
+      if (drag.dragged) this.moveLines(drag.axis, drag.from, drag.count, drag.to);
+      else this.#selectLineByPointer(drag.axis, drag.index, false, false, this.#layout());
+    } else if (drag.kind === 'move') {
+      this.#elements.scroller.style.cursor = '';
+      this.#moveCells(drag.source, drag.target);
     } else if (drag.kind === 'fill') {
       if (drag.target) {
         const toggle = IS_MAC ? event.altKey : event.ctrlKey;
@@ -1106,13 +1224,104 @@ export class GridView implements GridCommands {
   #updateCursor(point: Point) {
     const layout = this.#layout();
     const target = this.#inClientArea(point) ? this.#resizeTarget(layout, point) : null;
+    const grab = !target && (this.#lineDragAt(layout, point) ?? this.#moveDragAt(layout, point));
     this.#elements.scroller.style.cursor = this.#unhideBand(layout, point)
       ? 'pointer'
       : target
         ? target.axis === 'columns'
           ? 'col-resize'
           : 'row-resize'
-        : '';
+        : grab
+          ? 'grab'
+          : '';
+  }
+
+  /** Pressing on a header of the selected rows/columns picks them up to move (as in Sheets). */
+  #lineDragAt(layout: GridLayout, point: Point): Drag | null {
+    const hit = layout.hitTest(point.x, point.y);
+    if (hit.area !== 'row-header' && hit.area !== 'column-header') return null;
+    if (this.#resizeTarget(layout, point) || this.#unhideBand(layout, point)) return null;
+    const axis: Axis = hit.area === 'row-header' ? 'rows' : 'columns';
+    const index = axis === 'rows' ? hit.row : hit.col;
+    const range = currentRange(this.#selection);
+    if (this.#selection.ranges.length !== 1 || !this.#isWholeLines(range, axis)) return null;
+    const [start, end] = axis === 'rows' ? [range.top, range.bottom] : [range.left, range.right];
+    if (index < start || index > end) return null;
+    return {
+      kind: 'lines',
+      axis,
+      from: start,
+      count: end - start + 1,
+      to: start,
+      index,
+      dragged: false,
+    };
+  }
+
+  /** Pressing on the selection's border picks its cells up to move (as in Sheets). */
+  #moveDragAt(layout: GridLayout, point: Point): Drag | null {
+    if (this.#selection.ranges.length !== 1 || this.#editor.mode !== 'idle') return null;
+    if (layout.hitTest(point.x, point.y).area !== 'cell') return null;
+    const range = currentRange(this.#selection);
+    if (this.#isWholeLines(range, 'rows') || this.#isWholeLines(range, 'columns')) return null;
+    const left = layout.colX(range.left);
+    const right = layout.colX(range.right + 1);
+    const top = layout.rowY(range.top);
+    const bottom = layout.rowY(range.bottom + 1);
+    const near = (a: number, b: number) => Math.abs(a - b) <= 3;
+    const withinX = point.x >= left - 3 && point.x <= right + 3;
+    const withinY = point.y >= top - 3 && point.y <= bottom + 3;
+    const onBorder =
+      (withinY && (near(point.x, left) || near(point.x, right))) ||
+      (withinX && (near(point.y, top) || near(point.y, bottom)));
+    if (!onBorder) return null;
+    const cell = this.#cellAtClamped(point);
+    const grab = {
+      row: Math.min(Math.max(cell.row - range.top, 0), range.bottom - range.top),
+      col: Math.min(Math.max(cell.col - range.left, 0), range.right - range.left),
+    };
+    return { kind: 'move', source: range, grab, target: range };
+  }
+
+  /** Follows the pointer while rows/columns or cells are being dragged to a new place. */
+  #dragGrabbedTo(point: Point) {
+    const drag = this.#drag;
+    const layout = this.#layout();
+    if (drag?.kind === 'lines') {
+      drag.dragged = true;
+      const rows = drag.axis === 'rows';
+      const along = rows ? Math.max(point.y, HEADER_HEIGHT) : Math.max(point.x, HEADER_WIDTH);
+      const index = rows ? layout.rowAt(along) : layout.columnAt(along);
+      const edge = (i: number) => (rows ? layout.rowY(i) : layout.colX(i));
+      let boundary = along - edge(index) > (edge(index + 1) - edge(index)) / 2 ? index + 1 : index;
+      // Dropping inside the dragged lines leaves them where they are.
+      if (boundary > drag.from && boundary < drag.from + drag.count) boundary = drag.from;
+      drag.to = boundary <= drag.from ? boundary : boundary - drag.count;
+      this.#overlays.showResizeLine(drag.axis, edge(boundary), layout);
+    } else if (drag?.kind === 'move') {
+      const model = this.#model;
+      const cell = this.#cellAtClamped(point);
+      const height = drag.source.bottom - drag.source.top;
+      const width = drag.source.right - drag.source.left;
+      const top = Math.min(Math.max(cell.row - drag.grab.row, 0), model.rowCount - 1 - height);
+      const left = Math.min(Math.max(cell.col - drag.grab.col, 0), model.columnCount - 1 - width);
+      drag.target = { top, left, bottom: top + height, right: left + width };
+      this.#scheduleRender();
+    }
+  }
+
+  /** Moves the cells `source` to `target` (same size), and selects them there. */
+  #moveCells(source: CellRange, target: CellRange) {
+    if (rangesEqual(source, target)) return;
+    this.#clip = null;
+    const to = { row: target.top, col: target.left };
+    this.#model.workbook.apply(moveCellsEdits(this.#model, source, to));
+    const { active } = this.#selection;
+    const moved = {
+      row: active.row + target.top - source.top,
+      col: active.col + target.left - source.left,
+    };
+    this.#setSelection({ ranges: [target], active: moved, anchor: moved });
   }
 
   /** The row/column boundary under a point in the headers, if it's close enough to drag. */
@@ -1144,24 +1353,29 @@ export class GridView implements GridCommands {
     return null;
   }
 
-  /** The band of hidden rows whose marker (in the row header) is under a point. */
-  #unhideBand(layout: GridLayout, { x, y }: Point): number[] | null {
-    if (x >= HIDDEN_MARKER * 2 + 6 || y < HEADER_HEIGHT) return null;
+  /** The band of hidden rows/columns whose marker (in the headers) is under a point. */
+  #unhideBand(layout: GridLayout, { x, y }: Point): { axis: Axis; lines: number[] } | null {
+    const reach = HIDDEN_MARKER * 2 + 6;
+    const axis: Axis | null =
+      x < reach && y >= HEADER_HEIGHT ? 'rows' : y < reach && x >= HEADER_WIDTH ? 'columns' : null;
+    if (!axis) return null;
     const model = this.#model;
-    const row = layout.rowAt(y);
-    const band: number[] = [];
-    if (layout.rowY(row + 1) - y <= HIDDEN_MARKER + 4) {
-      for (let r = row + 1; model.isRowHidden(r); r++) band.push(r);
+    const along = axis === 'rows' ? y : x;
+    const index = axis === 'rows' ? layout.rowAt(y) : layout.columnAt(x);
+    const edge = (i: number) => (axis === 'rows' ? layout.rowY(i) : layout.colX(i));
+    const lines: number[] = [];
+    if (edge(index + 1) - along <= HIDDEN_MARKER + 4) {
+      for (let i = index + 1; model.isHidden(axis, i); i++) lines.push(i);
     }
-    if (band.length === 0 && y - layout.rowY(row) <= HIDDEN_MARKER + 4) {
-      for (let r = row - 1; r >= 0 && model.isRowHidden(r); r--) band.push(r);
+    if (lines.length === 0 && along - edge(index) <= HIDDEN_MARKER + 4) {
+      for (let i = index - 1; i >= 0 && model.isHidden(axis, i); i--) lines.push(i);
     }
-    return band.length > 0 ? band : null;
+    return lines.length > 0 ? { axis, lines } : null;
   }
 
   #unhideAt(layout: GridLayout, point: Point): boolean {
     const band = this.#unhideBand(layout, point);
-    if (band) this.#apply(hideRowsEdit(this.#model, band, false));
+    if (band) this.#apply(hideLinesEdit(this.#model, band.axis, band.lines, false));
     return band !== null;
   }
 
@@ -1199,7 +1413,7 @@ export class GridView implements GridCommands {
   #autoScrollDelta(point: Point): Point | null {
     const drag = this.#drag;
     if (!drag || drag.kind === 'resize') return null;
-    const mode = drag.kind === 'select' ? drag.mode : 'cells';
+    const mode = drag.kind === 'select' ? drag.mode : drag.kind === 'lines' ? drag.axis : 'cells';
     const layout = this.#layout();
     let x = 0;
     let y = 0;
@@ -1231,6 +1445,8 @@ export class GridView implements GridCommands {
       this.#scheduleRender();
     } else if (drag?.kind === 'reference') {
       this.#pointAt(this.#cellAtClamped(this.#pointer));
+    } else if (drag?.kind === 'lines' || drag?.kind === 'move') {
+      this.#dragGrabbedTo(this.#pointer);
     } else {
       this.#dragSelectTo(this.#pointer);
     }
@@ -1238,40 +1454,94 @@ export class GridView implements GridCommands {
   };
 
   // ---------------------------------------------------------------------------------------------
-  // Context menu (row headers)
+  // Context menus (row headers, column headers, cells)
 
   #onContextMenu = (event: MouseEvent) => {
     const point = this.#localPoint(event);
-    if (point.x >= HEADER_WIDTH || point.y < HEADER_HEIGHT || !this.#inClientArea(point)) return;
+    // Outside a Mac, Ctrl+click adds to the selection (pointerdown), it isn't a right-click.
+    if (!this.#inClientArea(point) || (!IS_MAC && event.ctrlKey && event.button === 0)) return;
+    const layout = this.#layout();
+    const hit = layout.hitTest(point.x, point.y);
+    if (hit.area === 'corner' || hit.area === 'outside') return;
     event.preventDefault();
     this.#commitEdit();
-    const layout = this.#layout();
-    const row = layout.rowAt(point.y);
-    // Right-clicking a row outside the selected rows selects that row first.
-    const inSelectedRows = this.#selection.ranges.some(
-      (range) => this.#isWholeLines(range, 'rows') && row >= range.top && row <= range.bottom,
-    );
-    if (!inSelectedRows) this.#selectLineByPointer('rows', row, false, false, layout);
-    this.#openRowMenu(point.x, point.y);
+    if (hit.area === 'cell') {
+      // Right-clicking outside the selection selects the cell first.
+      const cell = { row: hit.row, col: hit.col };
+      if (!this.#selection.ranges.some((range) => containsCell(range, cell))) {
+        this.#selectCell(cell, false);
+      }
+      this.#openCellMenu(point.x, point.y);
+      return;
+    }
+    const axis: Axis = hit.area === 'row-header' ? 'rows' : 'columns';
+    const index = axis === 'rows' ? hit.row : hit.col;
+    // Right-clicking a row/column outside the selected ones selects it first.
+    const inSelected = this.#selection.ranges.some((range) => {
+      const [start, end] = axis === 'rows' ? [range.top, range.bottom] : [range.left, range.right];
+      return this.#isWholeLines(range, axis) && index >= start && index <= end;
+    });
+    if (!inSelected) this.#selectLineByPointer(axis, index, false, false, layout);
+    this.#openLineMenu(axis, point.x, point.y);
   };
 
-  #openRowMenu(x: number, y: number) {
+  /** Insert, delete, hide and unhide for the selected rows or columns (as Sheets' header menus). */
+  #openLineMenu(axis: Axis, x: number, y: number) {
     const model = this.#model;
-    const rows = this.#selectedRows();
-    const first = rows[0] + 1;
-    const last = rows[rows.length - 1] + 1;
+    const range = currentRange(this.#selection);
+    const rows = axis === 'rows';
+    const [start, end] = rows ? [range.top, range.bottom] : [range.left, range.right];
+    const label = (i: number) => (rows ? String(i + 1) : columnLabel(i));
+    const count = end - start + 1;
+    const noun = rows ? (count === 1 ? 'row' : 'rows') : count === 1 ? 'column' : 'columns';
+    const span = count === 1 ? label(start) : `${label(start)} – ${label(end)}`;
     const items: MenuItem[] = [
       {
-        label: first === last ? `Hide row ${first}` : `Hide rows ${first} – ${last}`,
-        action: () => this.hideRows(),
+        label: `Insert ${count} ${noun} ${rows ? 'above' : 'left'}`,
+        action: () => this.insertLines(axis, false),
       },
+      {
+        label: `Insert ${count} ${noun} ${rows ? 'below' : 'right'}`,
+        action: () => this.insertLines(axis, true),
+      },
+      { label: `Delete ${noun} ${span}`, action: () => this.deleteLines(axis) },
+      { label: `Hide ${noun} ${span}`, action: () => this.hideLines(axis) },
     ];
+    const lines = this.#selectedLines(axis);
     const nearHidden =
-      rows.some((row) => model.isRowHidden(row)) ||
-      model.isRowHidden(first - 2) ||
-      model.isRowHidden(last);
-    if (nearHidden) items.push({ label: 'Unhide rows', action: () => this.unhideRows() });
-    this.#menu.open(x, y, 'Row actions', items);
+      lines.some((i) => model.isHidden(axis, i)) ||
+      model.isHidden(axis, lines[0] - 1) ||
+      model.isHidden(axis, lines[lines.length - 1] + 1);
+    if (nearHidden) {
+      items.push({
+        label: `Unhide ${rows ? 'rows' : 'columns'}`,
+        action: () => this.unhideLines(axis),
+      });
+    }
+    this.#menu.open(x, y, rows ? 'Row actions' : 'Column actions', items);
+  }
+
+  /** Inserting and deleting rows/columns around the selected cells. */
+  #openCellMenu(x: number, y: number) {
+    const range = currentRange(this.#selection);
+    const rowCount = range.bottom - range.top + 1;
+    const colCount = range.right - range.left + 1;
+    const rows = rowCount === 1 ? '1 row' : `${rowCount} rows`;
+    const cols = colCount === 1 ? '1 column' : `${colCount} columns`;
+    this.#menu.open(x, y, 'Cell actions', [
+      { label: `Insert ${rows} above`, action: () => this.insertLines('rows', false) },
+      { label: `Insert ${rows} below`, action: () => this.insertLines('rows', true) },
+      { label: `Insert ${cols} left`, action: () => this.insertLines('columns', false) },
+      { label: `Insert ${cols} right`, action: () => this.insertLines('columns', true) },
+      {
+        label: rowCount === 1 ? 'Delete row' : 'Delete rows',
+        action: () => this.deleteLines('rows'),
+      },
+      {
+        label: colCount === 1 ? 'Delete column' : 'Delete columns',
+        action: () => this.deleteLines('columns'),
+      },
+    ]);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1364,10 +1634,21 @@ export class GridView implements GridCommands {
         return;
       }
     }
-    if (shortcut && code === 'Digit9' && (altKey || shiftKey)) {
+    // Hide/unhide rows (9) and columns (0) with Alt / Shift, as in Sheets.
+    if (shortcut && (code === 'Digit9' || code === 'Digit0') && (altKey || shiftKey)) {
       event.preventDefault();
-      if (altKey) this.hideRows();
-      else this.unhideRows();
+      const axis: Axis = code === 'Digit9' ? 'rows' : 'columns';
+      if (altKey) this.hideLines(axis);
+      else this.unhideLines(axis);
+      return;
+    }
+    // Insert (=) or delete (-) the selected rows, or columns if whole columns are selected.
+    if (shortcut && altKey && (code === 'Equal' || code === 'Minus')) {
+      event.preventDefault();
+      const range = currentRange(this.#selection);
+      const axis: Axis = this.#isWholeLines(range, 'columns') ? 'columns' : 'rows';
+      if (code === 'Equal') this.insertLines(axis, false);
+      else this.deleteLines(axis);
       return;
     }
     if (shortcut && !altKey) {
@@ -1455,11 +1736,15 @@ export class GridView implements GridCommands {
         break;
       case 'ContextMenu':
       case 'F10':
-        // The Menu key or Shift+F10 opens the row menu when whole rows are selected.
+        // The Menu key or Shift+F10 opens the menu for the selected rows, columns or cells.
         if (key === 'F10' && !shiftKey) break;
+        event.preventDefault();
         if (this.#selection.ranges.every((range) => this.#isWholeLines(range, 'rows'))) {
-          event.preventDefault();
-          this.#openRowMenu(4, HEADER_HEIGHT + 4);
+          this.#openLineMenu('rows', 4, HEADER_HEIGHT + 4);
+        } else if (this.#selection.ranges.every((range) => this.#isWholeLines(range, 'columns'))) {
+          this.#openLineMenu('columns', HEADER_WIDTH + 4, 4);
+        } else {
+          this.#openCellMenu(HEADER_WIDTH + 4, HEADER_HEIGHT + 4);
         }
         break;
     }
@@ -1850,13 +2135,23 @@ export class GridView implements GridCommands {
   }
 
   #undo() {
-    const edit = this.#model.undo();
-    if (edit?.range) this.#selectRange(edit.range);
+    this.#showStep(this.#model.workbook.undo());
   }
 
   #redo() {
-    const edit = this.#model.redo();
-    if (edit?.range) this.#selectRange(edit.range);
+    this.#showStep(this.#model.workbook.redo());
+  }
+
+  /** Shows what an undo/redo changed: its range, on its sheet (switching sheets, as Sheets does). */
+  #showStep(step: Step | null) {
+    if (!step) return;
+    const { sheet, edit } = step.edits[0];
+    if (sheet !== this.#model) {
+      this.#controller?.showSheet(sheet, edit.range);
+      return;
+    }
+    if (edit.range) this.#selectRange(edit.range);
+    else this.#clampSelection();
   }
 
   /** Rows/columns a resize applies to: every whole selected one, if the dragged one is among them. */

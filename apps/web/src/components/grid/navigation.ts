@@ -13,8 +13,9 @@ export interface NavContext {
   rowCount: number;
   columnCount: number;
   isEmpty: (row: number, col: number) => boolean;
-  /** Hidden rows are skipped by every move. */
+  /** Hidden rows and columns are skipped by every move. */
   isHidden?: (row: number) => boolean;
+  isColumnHidden?: (col: number) => boolean;
   mergeAt?: (row: number, col: number) => CellRange | null;
 }
 
@@ -22,7 +23,8 @@ export interface NavContext {
 function step(row: number, col: number, dRow: number, dCol: number, ctx: NavContext) {
   let r = row + dRow;
   while (dRow !== 0 && r >= 0 && r < ctx.rowCount && ctx.isHidden?.(r)) r += dRow;
-  const c = col + dCol;
+  let c = col + dCol;
+  while (dCol !== 0 && c >= 0 && c < ctx.columnCount && ctx.isColumnHidden?.(c)) c += dCol;
   return r >= 0 && r < ctx.rowCount && c >= 0 && c < ctx.columnCount ? { row: r, col: c } : null;
 }
 

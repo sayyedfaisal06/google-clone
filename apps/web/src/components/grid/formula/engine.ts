@@ -112,6 +112,24 @@ export class FormulaEngine {
     this.#invalidate([...changed, ...this.#volatile]);
   }
 
+  /**
+   * Forgets every value and dependency and registers all formulas again: after rows or columns are
+   * inserted, deleted or moved, or sheets are renamed or removed, cells' positions have changed.
+   */
+  rebuild() {
+    this.#cache.clear();
+    this.#cellDependents.clear();
+    this.#rangeDependencies.clear();
+    this.#registrations.clear();
+    this.#volatile.clear();
+    this.#missingSheet.clear();
+    for (const sheet of this.#workbook.sheets) {
+      for (const [row, col, input] of sheet.allCells()) {
+        if (input instanceof Formula) this.#register(sheet, keyOf(sheet.id, row, col), input);
+      }
+    }
+  }
+
   /** Formulas that referred to the new sheet's name before it existed now resolve. */
   sheetAdded() {
     const pending = [...this.#missingSheet];

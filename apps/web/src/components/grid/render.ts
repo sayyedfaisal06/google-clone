@@ -39,6 +39,7 @@ export interface PaintInput {
   style: (row: number, col: number) => CellFormat | undefined;
   merges: readonly CellRange[];
   hiddenRows: ReadonlySet<number>;
+  hiddenColumns: ReadonlySet<number>;
   /**
    * The cell open in the editor. It counts as filled, so neighbours' text stops at it, and its own
    * text isn't drawn (the editor shows it).
@@ -183,6 +184,8 @@ function paintCells(input: PaintInput, pane: Pane) {
       }
     }
     for (let c = pane.colStart; c < pane.colEnd; c++) {
+      // A hidden column's line would double up with its neighbour's.
+      if (colEdges[c - pane.colStart + 1] === colEdges[c - pane.colStart]) continue;
       const x = px(colEdges[c - pane.colStart + 1]) - half;
       for (let r = pane.rowStart; r < pane.rowEnd; r++) {
         const i = r - pane.rowStart;
@@ -452,8 +455,10 @@ function layoutRow(
   const rowMerges = allMerges.filter((m) => m.top <= row && m.bottom >= row);
   const merged = (column: number) => rowMerges.some((m) => column >= m.left && column <= m.right);
   const isEditing = (column: number) => editing?.row === row && editing.col === column;
+  // Hidden columns count as empty, so text spills across them.
   const isEmpty = (column: number) =>
-    !merged(column) && !isEditing(column) && display(row, column) === null;
+    columns.size(column) === 0 ||
+    (!merged(column) && !isEditing(column) && display(row, column) === null);
   const inDomain = (column: number) => column >= pane.colDomainStart && column < pane.colDomainEnd;
   // Only the nearest non-empty cell on each side of the view can spill into it.
   const nearestNonEmpty = (from: number, step: 1 | -1) => {
@@ -471,7 +476,7 @@ function layoutRow(
   if (after !== -1) candidates.push(after);
 
   for (const column of candidates) {
-    if (merged(column) || isEditing(column)) continue;
+    if (merged(column) || isEditing(column) || columns.size(column) === 0) continue;
     const cell = display(row, column);
     if (!cell) continue;
 
@@ -648,7 +653,8 @@ function paintHeaders(input: PaintInput) {
 
 function paintHeaderSegment(input: PaintInput, axis: Axis, segment: HeaderSegment) {
   if (segment.end <= segment.start || segment.size <= 0) return;
-  const { ctx, dpr, layout, theme, selection, hiddenRows } = input;
+  const { ctx, dpr, layout, theme, selection } = input;
+  const hidden = axis === 'columns' ? input.hiddenColumns : input.hiddenRows;
   const px = (cssPx: number) => Math.round(cssPx * dpr);
   const lineWidth = Math.max(1, Math.round(dpr));
   const half = lineWidth / 2;
@@ -657,7 +663,7 @@ function paintHeaderSegment(input: PaintInput, axis: Axis, segment: HeaderSegmen
   const otherCount = columns ? layout.rows.count : layout.columns.count;
   const edge = (i: number) =>
     columns ? layout.paneX(i, segment.scrolled) : layout.paneY(i, segment.scrolled);
-  const isHidden = (i: number) => !columns && hiddenRows.has(i);
+  const isHidden = (i: number) => hidden.has(i);
   const clipStart = px(segment.from);
   const clipEnd = px(segment.from + segment.size);
 
@@ -713,18 +719,30 @@ function paintHeaderSegment(input: PaintInput, axis: Axis, segment: HeaderSegmen
     if (columns) ctx.fillText(columnLabel(i), middle, HEADER_HEIGHT / 2);
     else ctx.fillText(String(i + 1), HEADER_WIDTH / 2, middle);
 
-    // Triangles pointing at a band of hidden rows (click them to unhide).
-    if (!columns && hiddenRows.has(i + 1)) {
-      const y = edge(i + 1) - 2;
-      markers.moveTo(2, y);
-      markers.lineTo(2 + HIDDEN_MARKER * 2, y);
-      markers.lineTo(2 + HIDDEN_MARKER, y - HIDDEN_MARKER);
+    // Triangles pointing at a band of hidden rows/columns (click them to unhide).
+    if (hidden.has(i + 1)) {
+      const at = edge(i + 1) - 2;
+      if (columns) {
+        markers.moveTo(at, 2);
+        markers.lineTo(at, 2 + HIDDEN_MARKER * 2);
+        markers.lineTo(at - HIDDEN_MARKER, 2 + HIDDEN_MARKER);
+      } else {
+        markers.moveTo(2, at);
+        markers.lineTo(2 + HIDDEN_MARKER * 2, at);
+        markers.lineTo(2 + HIDDEN_MARKER, at - HIDDEN_MARKER);
+      }
     }
-    if (!columns && i > 0 && hiddenRows.has(i - 1)) {
-      const y = edge(i) + 2;
-      markers.moveTo(2, y);
-      markers.lineTo(2 + HIDDEN_MARKER * 2, y);
-      markers.lineTo(2 + HIDDEN_MARKER, y + HIDDEN_MARKER);
+    if (i > 0 && hidden.has(i - 1)) {
+      const at = edge(i) + 2;
+      if (columns) {
+        markers.moveTo(at, 2);
+        markers.lineTo(at, 2 + HIDDEN_MARKER * 2);
+        markers.lineTo(at + HIDDEN_MARKER, 2 + HIDDEN_MARKER);
+      } else {
+        markers.moveTo(2, at);
+        markers.lineTo(2 + HIDDEN_MARKER * 2, at);
+        markers.lineTo(2 + HIDDEN_MARKER, at + HIDDEN_MARKER);
+      }
     }
   }
   ctx.fillStyle = theme.headerText;

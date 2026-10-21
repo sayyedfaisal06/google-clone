@@ -5,7 +5,6 @@ import {
   DEFAULT_COLUMN_WIDTH,
   DEFAULT_ROW_HEIGHT,
   MAX_COLUMNS,
-  MAX_HISTORY,
   MAX_ROWS,
 } from './constants.ts';
 import { alignmentOf, formatValue, numberFormat } from './format.ts';
@@ -15,6 +14,8 @@ import type { Formula } from './formula/formula.ts';
 import type { Value } from './formula/values.ts';
 import type { CellRange, Selection } from './selection.ts';
 import { AxisSizes } from './sizes.ts';
+import { inverseChange, lineMap, remapKeys, remapSet } from './structure.ts';
+import type { StructureChange } from './structure.ts';
 import { cellFont, cellText, fontSizeOf, LINE_HEIGHT, textLines } from './text.ts';
 import type { Workbook } from './workbook.ts';
 
@@ -46,7 +47,8 @@ export interface SizeChange {
 }
 
 export interface HiddenChange {
-  row: number;
+  axis: Axis;
+  index: number;
   before: boolean;
   after: boolean;
 }
@@ -59,6 +61,10 @@ export interface Edit {
   hidden?: HiddenChange[];
   merges?: { before: CellRange[]; after: CellRange[] };
   conditionalFormats?: { before: ConditionalFormat[]; after: ConditionalFormat[] };
+  /** Rows or columns inserted, deleted or moved: written first, undone last (see #write). */
+  structure?: StructureChange;
+  /** Frozen rows and columns, `[rows, columns]`. */
+  frozen?: { before: [number, number]; after: [number, number] };
   /** Range to select when the step is undone or redone. */
   range?: CellRange;
 }
@@ -100,11 +106,9 @@ export class SheetModel {
   readonly #sizes: Record<Axis, Map<number, number>> = { rows: new Map(), columns: new Map() };
   /** Heights rows need for their text (bigger fonts, line breaks, wrapping), where over the default. */
   readonly #autoHeights = new Map<number, number>();
-  readonly #hidden = new Set<number>();
+  readonly #hidden: Record<Axis, Set<number>> = { rows: new Set(), columns: new Set() };
   #merges: CellRange[] = [];
   #conditionalFormats: ConditionalFormat[] = [];
-  readonly #undo: Edit[] = [];
-  readonly #redo: Edit[] = [];
   readonly #listeners = new Set<() => void>();
   #rows: AxisSizes | null = null;
   #columns: AxisSizes | null = null;
@@ -120,14 +124,19 @@ export class SheetModel {
     if (!this.#rows) {
       const overrides = new Map(this.#autoHeights);
       for (const [row, size] of this.#sizes.rows) overrides.set(row, size);
-      for (const row of this.#hidden) overrides.set(row, 0);
+      for (const row of this.#hidden.rows) overrides.set(row, 0);
       this.#rows = new AxisSizes(this.rowCount, this.defaultRowHeight, overrides);
     }
     return this.#rows;
   }
 
+  /** Column widths; hidden columns have width 0. */
   get columns(): AxisSizes {
-    this.#columns ??= new AxisSizes(this.columnCount, this.defaultColumnWidth, this.#sizes.columns);
+    if (!this.#columns) {
+      const overrides = new Map(this.#sizes.columns);
+      for (const col of this.#hidden.columns) overrides.set(col, 0);
+      this.#columns = new AxisSizes(this.columnCount, this.defaultColumnWidth, overrides);
+    }
     return this.#columns;
   }
 
@@ -172,6 +181,13 @@ export class SheetModel {
     };
   }
 
+  /** Every filled cell, as `[row, col, input]`, in no particular order. */
+  *allCells(): Generator<[number, number, CellInput]> {
+    for (const [row, cols] of this.#cells) {
+      for (const [col, input] of cols) yield [row, col, input];
+    }
+  }
+
   /** Every filled cell inside `range`, as `[row, col, input]`, in no particular order. */
   *cellsIn(range: CellRange): Generator<[number, number, CellInput]> {
     const span = range.bottom - range.top + 1;
@@ -208,11 +224,23 @@ export class SheetModel {
   }
 
   isRowHidden(row: number): boolean {
-    return this.#hidden.has(row);
+    return this.#hidden.rows.has(row);
+  }
+
+  isColumnHidden(col: number): boolean {
+    return this.#hidden.columns.has(col);
+  }
+
+  isHidden(axis: Axis, index: number): boolean {
+    return this.#hidden[axis].has(index);
   }
 
   get hiddenRows(): ReadonlySet<number> {
-    return this.#hidden;
+    return this.#hidden.rows;
+  }
+
+  get hiddenColumns(): ReadonlySet<number> {
+    return this.#hidden.columns;
   }
 
   get merges(): readonly CellRange[] {
@@ -233,32 +261,30 @@ export class SheetModel {
     return null;
   }
 
-  /** Applies an edit and records it for undo. */
+  /** Applies an edit as one undoable step (history is the workbook's, as in Sheets). */
   apply(edit: Edit) {
-    this.#write(edit, 'after');
-    this.#undo.push(edit);
-    if (this.#undo.length > MAX_HISTORY) this.#undo.shift();
-    this.#redo.length = 0;
-    this.#notify();
+    this.workbook.apply([{ sheet: this, edit }]);
   }
 
-  /** Reverts the last edit and returns it, or `null` if there is nothing to undo. */
+  /** Undoes the workbook's last step; returns this sheet's part of it, if any. */
   undo(): Edit | null {
-    const edit = this.#undo.pop();
-    if (!edit) return null;
-    this.#write(edit, 'before');
-    this.#redo.push(edit);
-    this.#notify();
-    return edit;
+    return this.workbook.undo()?.edits.find((e) => e.sheet === this)?.edit ?? null;
   }
 
   redo(): Edit | null {
-    const edit = this.#redo.pop();
-    if (!edit) return null;
-    this.#write(edit, 'after');
-    this.#undo.push(edit);
+    return this.workbook.redo()?.edits.find((e) => e.sheet === this)?.edit ?? null;
+  }
+
+  /**
+   * Writes one side of an edit, for the workbook's history (use apply() to make an edit). Listeners
+   * are told by notify(), once the whole step is written.
+   */
+  write(edit: Edit, side: 'before' | 'after') {
+    this.#write(edit, side);
+  }
+
+  notify() {
     this.#notify();
-    return edit;
   }
 
   /** Adds rows or columns at the end, up to the sheet limits. Not undoable. */
@@ -290,7 +316,46 @@ export class SheetModel {
     return () => this.#listeners.delete(listener);
   }
 
+  /**
+   * Writes one side of an edit. With a structure change, deleted lines are cleared and then the
+   * lines move before the rest is written (in the new coordinates); undo goes the other way.
+   */
   #write(edit: Edit, side: 'before' | 'after') {
+    const { structure } = edit;
+    if (structure && side === 'after') {
+      if (structure.cleared) this.#writeChanges(structure.cleared, side);
+      this.#restructure(structure, false);
+    }
+    this.#writeChanges(edit, side);
+    if (structure && side === 'before') {
+      this.#restructure(structure, true);
+      if (structure.cleared) this.#writeChanges(structure.cleared, side);
+    }
+  }
+
+  /** Moves everything keyed by row (or column) to where `change` (or its undo) puts it. */
+  #restructure(change: StructureChange, undo: boolean) {
+    const applied = undo ? inverseChange(change) : change;
+    const lines = lineMap(applied);
+    const delta =
+      applied.kind === 'insert' ? applied.count : applied.kind === 'delete' ? -applied.count : 0;
+    if (change.axis === 'rows') {
+      remapKeys(this.#cells, lines);
+      remapKeys(this.#formats, lines);
+      remapKeys(this.#autoHeights, lines);
+      this.rowCount = Math.max(1, Math.min(MAX_ROWS, this.rowCount + delta));
+      this.#rows = null;
+    } else {
+      for (const cols of this.#cells.values()) remapKeys(cols, lines);
+      for (const cols of this.#formats.values()) remapKeys(cols, lines);
+      this.columnCount = Math.max(1, Math.min(MAX_COLUMNS, this.columnCount + delta));
+      this.#columns = null;
+    }
+    remapKeys(this.#sizes[change.axis], lines);
+    remapSet(this.#hidden[change.axis], lines);
+  }
+
+  #writeChanges(edit: Edit, side: 'before' | 'after') {
     // Rows whose text may now need a different height.
     const refit = new Set<number>();
     for (const change of edit.cells ?? []) {
@@ -311,11 +376,13 @@ export class SheetModel {
       else this.#columns = null;
     }
     for (const change of edit.hidden ?? []) {
-      if (change[side]) this.#hidden.add(change.row);
-      else this.#hidden.delete(change.row);
-      this.#rows = null;
+      if (change[side]) this.#hidden[change.axis].add(change.index);
+      else this.#hidden[change.axis].delete(change.index);
+      if (change.axis === 'rows') this.#rows = null;
+      else this.#columns = null;
     }
     if (edit.merges) this.#merges = edit.merges[side];
+    if (edit.frozen) [this.frozenRows, this.frozenColumns] = edit.frozen[side];
     if (edit.conditionalFormats) this.#conditionalFormats = edit.conditionalFormats[side];
     if (edit.cells?.length) {
       this.workbook.engine.cellsChanged(

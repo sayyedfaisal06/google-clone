@@ -20,6 +20,8 @@ export interface OverlayState {
   copyRange: CellRange | null;
   /** Where a fill-handle drag would fill. */
   fillRange: CellRange | null;
+  /** Where dragged cells would land. */
+  moveRange: CellRange | null;
   /** Ranges referenced by the formula being edited, outlined in their colours. */
   references: readonly OverlayReference[];
 }
@@ -55,7 +57,7 @@ export class SelectionOverlays {
   }
 
   update(layout: GridLayout, state: OverlayState) {
-    const { selection, activeRange, copyRange, fillRange, references } = state;
+    const { selection, activeRange, copyRange, fillRange, moveRange, references } = state;
     layout.panes().forEach((pane, i) => {
       const element = this.#panes[i];
       element.hidden = pane.width <= 0 || pane.height <= 0;
@@ -84,6 +86,7 @@ export class SelectionOverlays {
       }
       if (copyRange) boxes.push([styles.copy, copyRange]);
       if (fillRange) boxes.push([styles.fill, fillRange]);
+      if (moveRange) boxes.push([styles.move, moveRange]);
       boxes.push([styles.active, activeRange]);
 
       let count = 0;

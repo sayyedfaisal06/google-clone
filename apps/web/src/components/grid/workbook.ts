@@ -1,5 +1,12 @@
+import { MAX_HISTORY } from './constants.ts';
 import { FormulaEngine } from './formula/engine.ts';
 import { SheetModel } from './model.ts';
+import type { Edit } from './model.ts';
+
+/** One undoable step: edits to one or more sheets, applied in order and undone in reverse. */
+export interface Step {
+  edits: { sheet: SheetModel; edit: Edit }[];
+}
 
 /**
  * All sheets of a spreadsheet, and the formula engine they share (so formulas can refer to other
@@ -13,6 +20,8 @@ export class Workbook {
   #activeId = 0;
   #nextId = 1;
   readonly #listeners = new Set<() => void>();
+  readonly #undo: Step[] = [];
+  readonly #redo: Step[] = [];
 
   constructor() {
     this.engine = new FormulaEngine(this);
@@ -54,6 +63,41 @@ export class Workbook {
   sheetByName(name: string): SheetModel | undefined {
     const lower = name.toLowerCase();
     return this.#sheets.find((sheet) => sheet.name.toLowerCase() === lower);
+  }
+
+  /** Applies edits to sheets as one undoable step. */
+  apply(edits: Step['edits']) {
+    if (edits.length === 0) return;
+    const step = { edits };
+    this.#write(step, 'after');
+    this.#undo.push(step);
+    if (this.#undo.length > MAX_HISTORY) this.#undo.shift();
+    this.#redo.length = 0;
+  }
+
+  /** Reverts the last step and returns it, or `null` if there is nothing to undo. */
+  undo(): Step | null {
+    const step = this.#undo.pop();
+    if (!step) return null;
+    this.#write(step, 'before');
+    this.#redo.push(step);
+    return step;
+  }
+
+  redo(): Step | null {
+    const step = this.#redo.pop();
+    if (!step) return null;
+    this.#write(step, 'after');
+    this.#undo.push(step);
+    return step;
+  }
+
+  #write(step: Step, side: 'before' | 'after') {
+    const edits = side === 'after' ? step.edits : [...step.edits].reverse();
+    for (const { sheet, edit } of edits) sheet.write(edit, side);
+    // Cells moved: every formula's position and dependencies change.
+    if (step.edits.some(({ edit }) => edit.structure)) this.engine.rebuild();
+    for (const sheet of new Set(step.edits.map((e) => e.sheet))) sheet.notify();
   }
 
   /** Called when sheets are added, removed, renamed or reordered, or another sheet is shown. */

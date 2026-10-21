@@ -1,5 +1,8 @@
 import { MAX_COLUMNS, MAX_ROWS } from '../constants.ts';
 import { columnLabel } from '../labels.ts';
+import type { Axis } from '../model.ts';
+import { mapSpan } from '../structure.ts';
+import type { LineMap } from '../structure.ts';
 import { tokenize } from './tokenize.ts';
 
 /**
@@ -50,4 +53,136 @@ export function cellReference(
   colAbsolute = false,
 ): string {
   return `${colAbsolute ? '$' : ''}${columnLabel(col)}${rowAbsolute ? '$' : ''}${row + 1}`;
+}
+
+/**
+ * Formula text after rows or columns of sheet `target` were inserted, deleted or moved (`map` gives
+ * each line's new place). The formula is on sheet `own`; references without a sheet name are to
+ * it. References follow their cells; one to a deleted cell becomes #REF!, and a range keeps the
+ * part of it that survives (as in Sheets). `$` doesn't pin references here.
+ */
+export function remapFormula(
+  text: string,
+  own: string,
+  target: string,
+  axis: Axis,
+  map: LineMap,
+): string {
+  if (!text.startsWith('=')) return text;
+  const source = text.slice(1);
+  let tokens;
+  try {
+    tokens = tokenize(source);
+  } catch {
+    return text;
+  }
+  const isTarget = (sheet: string | undefined) =>
+    (sheet ?? own).toLowerCase() === target.toLowerCase();
+
+  let result = '';
+  let copied = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    let replacement: string | null = null;
+    let end = token.end;
+    if (token.type === 'cell') {
+      const prefix = source.slice(token.start, token.refStart);
+      const next = tokens[i + 2];
+      const isRange = tokens[i + 1]?.type === ':' && next?.type === 'cell' && !next.sheet;
+      if (!isTarget(token.sheet)) {
+        // A range's second end has no sheet name of its own; skip it with the first.
+        if (isRange) i += 2;
+        continue;
+      }
+      if (isRange && next.type === 'cell') {
+        // A range: its ends move together along `axis`.
+        const [start, stop] = axis === 'rows' ? [token.row, next.row] : [token.col, next.col];
+        const span = mapSpan(map, Math.min(start, stop), Math.max(start, stop));
+        if (!span) {
+          replacement = '#REF!';
+        } else {
+          const at = (cell: typeof token, line: number) =>
+            axis === 'rows'
+              ? cellReference(line, cell.col, cell.rowAbsolute, cell.colAbsolute)
+              : cellReference(cell.row, line, cell.rowAbsolute, cell.colAbsolute);
+          const [first, last] = start <= stop ? span : [span[1], span[0]];
+          replacement = `${prefix}${at(token, first)}:${at(next, last)}`;
+        }
+        end = next.end;
+        i += 2;
+      } else {
+        const moved = map(axis === 'rows' ? token.row : token.col);
+        replacement =
+          moved === null
+            ? '#REF!'
+            : prefix +
+              (axis === 'rows'
+                ? cellReference(moved, token.col, token.rowAbsolute, token.colAbsolute)
+                : cellReference(token.row, moved, token.rowAbsolute, token.colAbsolute));
+      }
+    } else if (token.type === 'columns' && axis === 'columns' && isTarget(token.sheet)) {
+      const span = mapSpan(map, token.left, token.right);
+      replacement = span
+        ? `${source.slice(token.start, token.refStart)}${token.leftAbsolute ? '$' : ''}${columnLabel(span[0])}:${token.rightAbsolute ? '$' : ''}${columnLabel(span[1])}`
+        : '#REF!';
+    }
+    if (replacement === null) continue;
+    result += source.slice(copied, token.start) + replacement;
+    copied = end;
+  }
+  const remapped = `=${result}${source.slice(copied)}`;
+  return remapped === text ? text : remapped;
+}
+
+/**
+ * Formula text after the cells `source` on sheet `target` moved by `dRow`/`dCol` (dragged to a new
+ * place): references to cells inside it, and ranges wholly inside it, follow them (as in Sheets).
+ * The formula is on sheet `own`.
+ */
+export function moveReferences(
+  text: string,
+  own: string,
+  target: string,
+  source: { top: number; left: number; bottom: number; right: number },
+  dRow: number,
+  dCol: number,
+): string {
+  if (!text.startsWith('=')) return text;
+  const body = text.slice(1);
+  let tokens;
+  try {
+    tokens = tokenize(body);
+  } catch {
+    return text;
+  }
+  const inSource = (row: number, col: number) =>
+    row >= source.top && row <= source.bottom && col >= source.left && col <= source.right;
+  const moved = (cell: { row: number; col: number; rowAbsolute: boolean; colAbsolute: boolean }) =>
+    cellReference(cell.row + dRow, cell.col + dCol, cell.rowAbsolute, cell.colAbsolute);
+
+  let result = '';
+  let copied = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type !== 'cell') continue;
+    const next = tokens[i + 2];
+    const isRange = tokens[i + 1]?.type === ':' && next?.type === 'cell' && !next.sheet;
+    const onTarget = (token.sheet ?? own).toLowerCase() === target.toLowerCase();
+    const prefix = body.slice(token.start, token.refStart);
+    let replacement: string | null = null;
+    let end = token.end;
+    if (isRange && next.type === 'cell') {
+      if (onTarget && inSource(token.row, token.col) && inSource(next.row, next.col)) {
+        replacement = `${prefix}${moved(token)}:${moved(next)}`;
+      }
+      end = next.end;
+      i += 2;
+    } else if (onTarget && inSource(token.row, token.col)) {
+      replacement = prefix + moved(token);
+    }
+    if (replacement === null) continue;
+    result += body.slice(copied, token.start) + replacement;
+    copied = end;
+  }
+  return copied === 0 ? text : `=${result}${body.slice(copied)}`;
 }
