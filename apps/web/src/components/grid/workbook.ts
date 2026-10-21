@@ -8,17 +8,29 @@ import { SheetModel } from './model.ts';
 export class Workbook {
   readonly engine: FormulaEngine;
   #sheets: readonly SheetModel[] = [];
+  #activeId = 0;
   #nextId = 1;
   readonly #listeners = new Set<() => void>();
 
   constructor() {
     this.engine = new FormulaEngine(this);
-    this.addSheet();
+    this.#activeId = this.addSheet().id;
   }
 
   /** The sheets, in tab order. A new array whenever sheets are added (usable as a React snapshot). */
   get sheets(): readonly SheetModel[] {
     return this.#sheets;
+  }
+
+  /** The sheet being shown. */
+  get activeSheet(): SheetModel {
+    return this.sheetById(this.#activeId) ?? this.#sheets[0];
+  }
+
+  setActiveSheet(id: number) {
+    if (id === this.#activeId || !this.sheetById(id)) return;
+    this.#activeId = id;
+    this.#notify();
   }
 
   addSheet(): SheetModel {
@@ -28,7 +40,7 @@ export class Workbook {
     const sheet = new SheetModel(this, id, `Sheet${number}`);
     this.#sheets = [...this.#sheets, sheet];
     this.engine.sheetAdded();
-    for (const listener of this.#listeners) listener();
+    this.#notify();
     return sheet;
   }
 
@@ -42,8 +54,13 @@ export class Workbook {
     return this.#sheets.find((sheet) => sheet.name.toLowerCase() === lower);
   }
 
-  subscribe(listener: () => void): () => void {
+  /** Called when sheets are added, removed, renamed or reordered, or another sheet is shown. */
+  subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  };
+
+  #notify() {
+    for (const listener of this.#listeners) listener();
   }
 }

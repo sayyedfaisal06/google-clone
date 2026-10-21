@@ -40,6 +40,11 @@ export class CellEditor {
     return this.element.textContent ?? '';
   }
 
+  /** Replaces the text without touching the page's selection (it's typed elsewhere). */
+  setText(text: string) {
+    if (this.text !== text) this.element.textContent = text;
+  }
+
   /** The caret's offset into `text`, or `null` if the page's selection isn't in the editor. */
   get caret(): number | null {
     const selection = getSelection();

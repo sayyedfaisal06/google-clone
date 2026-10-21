@@ -1,6 +1,10 @@
+import { addressRange, parseAddress } from './address.ts';
 import type { CellFormat, FormatType } from './format.ts';
+import type { Direction } from './navigation.ts';
+import type { CellRange } from './selection.ts';
+import type { Workbook } from './workbook.ts';
 
-/** What the toolbar shows for the current selection. */
+/** What the toolbar and formula bar show for the current selection. */
 export interface ToolbarState {
   /** A grid is mounted and can take commands. */
   active: boolean;
@@ -10,31 +14,66 @@ export interface ToolbarState {
   merged: boolean;
   /** The current range can be merged (more than one cell, not across frozen rows/columns). */
   canMerge: boolean;
+  /** The name box: the active cell or current range, e.g. `B2` or `B2:D5`. */
+  address: string;
+  /** The formula bar: what the active cell holds as typed (its formula, not its value). */
+  content: string;
+  /** A cell is being edited (in the cell or the formula bar). */
+  editing: boolean;
 }
 
-/** Commands a mounted grid accepts from the toolbar. */
+/** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
+export type EditEnd = Direction | 'stay' | 'cancel';
+
+/** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
   toolbarState(): Omit<ToolbarState, 'active'>;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
   toggleMerge(): void;
+  /** Selects a range (growing the sheet if needed) and scrolls it into view. */
+  select(range: CellRange): void;
+  /** Edits the active cell from the formula bar, showing `text` in the cell too. */
+  editFromBar(text: string): void;
+  finishEdit(end: EditEnd): void;
+  /** Whether focus moving to `element` stays in the grid. */
+  contains(element: Element): boolean;
   focus(): void;
 }
 
-const INACTIVE: ToolbarState = { active: false, format: undefined, merged: false, canMerge: false };
+const INACTIVE: ToolbarState = {
+  active: false,
+  format: undefined,
+  merged: false,
+  canMerge: false,
+  address: '',
+  content: '',
+  editing: false,
+};
 
 /**
- * Connects the toolbar (in the page layout) to the grid (in the page content): the mounted grid
- * attaches itself and reports changes; the toolbar reads the state and sends commands.
+ * Connects the toolbar and formula bar (in the page layout) to the grid (in the page content):
+ * the mounted grid attaches itself and reports changes; they read the state and send commands.
  */
 export class GridController {
+  readonly #workbook: Workbook;
   #grid: GridCommands | null = null;
   #state: ToolbarState = INACTIVE;
+  /** Focus the next grid to attach (after going to another sheet). */
+  #focusOnAttach = false;
   readonly #listeners = new Set<() => void>();
+
+  constructor(workbook: Workbook) {
+    this.#workbook = workbook;
+  }
 
   attach(grid: GridCommands) {
     this.#grid = grid;
     this.refresh();
+    if (this.#focusOnAttach) {
+      this.#focusOnAttach = false;
+      grid.focus();
+    }
   }
 
   detach(grid: GridCommands) {
@@ -48,16 +87,7 @@ export class GridController {
     const next: ToolbarState = this.#grid
       ? { active: true, ...this.#grid.toolbarState() }
       : INACTIVE;
-    const current = this.#state;
-    if (
-      next.active === current.active &&
-      next.merged === current.merged &&
-      next.canMerge === current.canMerge &&
-      next.format?.type === current.format?.type &&
-      next.format?.decimals === current.format?.decimals
-    ) {
-      return;
-    }
+    if (JSON.stringify(next) === JSON.stringify(this.#state)) return;
     this.#state = next;
     for (const listener of this.#listeners) listener();
   }
@@ -70,6 +100,10 @@ export class GridController {
       this.#listeners.delete(listener);
     };
   };
+
+  focusGrid() {
+    this.#grid?.focus();
+  }
 
   setFormat(type: FormatType) {
     this.#grid?.setFormat(type);
@@ -84,5 +118,50 @@ export class GridController {
   toggleMerge() {
     this.#grid?.toggleMerge();
     this.#grid?.focus();
+  }
+
+  /**
+   * Goes to an address typed in the name box (e.g. `C10`, `B2:D5`, `B:D`, `Sheet2!A1`), showing
+   * its sheet if it's another one. Returns false if the text isn't an address of a sheet.
+   */
+  goTo(text: string): boolean {
+    const address = parseAddress(text);
+    const workbook = this.#workbook;
+    const sheet = address?.sheet ? workbook.sheetByName(address.sheet) : workbook.activeSheet;
+    if (!address || !sheet) return false;
+    if (sheet === workbook.activeSheet) {
+      this.#grid?.select(addressRange(address, sheet.rowCount, sheet.columnCount));
+      this.#grid?.focus();
+      return true;
+    }
+    if (address.kind === 'cells')
+      sheet.ensureSize(address.range.bottom + 1, address.range.right + 1);
+    const range = addressRange(address, sheet.rowCount, sheet.columnCount);
+    const corner = { row: range.top, col: range.left };
+    sheet.viewState = {
+      scrollLeft: 0,
+      scrollTop: 0,
+      ...sheet.viewState,
+      selection: { ranges: [range], active: corner, anchor: corner },
+      reveal: true,
+    };
+    this.#focusOnAttach = true;
+    workbook.setActiveSheet(sheet.id);
+    return true;
+  }
+
+  editFromBar(text: string) {
+    this.#grid?.editFromBar(text);
+  }
+
+  /** Ends editing from the formula bar, and returns focus to the grid unless it went elsewhere. */
+  finishEdit(end: EditEnd, focusGrid = true) {
+    this.#grid?.finishEdit(end);
+    if (focusGrid) this.#grid?.focus();
+  }
+
+  /** Whether focus moving to `element` stays in the grid (so formula-bar editing continues there). */
+  gridContains(element: Element | null): boolean {
+    return element !== null && (this.#grid?.contains(element) ?? false);
   }
 }

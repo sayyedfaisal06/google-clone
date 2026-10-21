@@ -32,7 +32,8 @@ import {
 import { ContextMenu } from './context-menu.ts';
 import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
-import type { GridCommands, GridController } from './controller.ts';
+import { formatAddress } from './address.ts';
+import type { EditEnd, GridCommands, GridController } from './controller.ts';
 import type { CellFormat, FormatType } from './format.ts';
 import {
   formulaReferences,
@@ -215,6 +216,8 @@ export class GridView implements GridCommands {
    * detached the scroller, which then reports 0.
    */
   #scrollPosition = { left: 0, top: 0 };
+  /** Scroll the active cell into view once the grid has a size (see ViewState.reveal). */
+  #reveal = false;
 
   constructor(elements: GridElements, model: SheetModel, controller?: GridController) {
     // Opaque: the compositor doesn't need to blend the canvas with what's behind it.
@@ -253,6 +256,7 @@ export class GridView implements GridCommands {
       elements.scroller.scrollLeft = model.viewState.scrollLeft;
       elements.scroller.scrollTop = model.viewState.scrollTop;
       this.#scrollPosition = { left: model.viewState.scrollLeft, top: model.viewState.scrollTop };
+      this.#reveal = model.viewState.reveal ?? false;
     }
 
     const { container, scroller, editor, controls } = elements;
@@ -320,12 +324,53 @@ export class GridView implements GridCommands {
 
   toolbarState() {
     const { active } = this.#selection;
+    const model = this.#model;
     const range = currentRange(this.#selection);
+    const editing = this.#editor.mode !== 'idle';
     return {
-      format: this.#model.formatAt(active.row, active.col),
-      merged: this.#model.merges.some((merge) => intersects(merge, range)),
+      format: model.formatAt(active.row, active.col),
+      merged: model.merges.some((merge) => intersects(merge, range)),
       canMerge: !isSingleCell(range) && !this.#crossesFreeze(range),
+      address: rangesEqual(range, this.#activeRange())
+        ? cellAddress(active)
+        : formatAddress(range, model.rowCount, model.columnCount),
+      content: editing
+        ? this.#editor.text
+        : editText(model.getInput(active.row, active.col), model.formatAt(active.row, active.col)),
+      editing,
     };
+  }
+
+  select(range: CellRange) {
+    this.#model.ensureSize(range.bottom + 1, range.right + 1);
+    this.#commitEdit();
+    this.#selectRange(this.#withMerges(range));
+  }
+
+  /** Edits the active cell from the formula bar: the cell editor shows the same text. */
+  editFromBar(text: string) {
+    if (this.#editor.mode === 'idle') {
+      this.#beginEdit('edit', text);
+      return;
+    }
+    this.#editor.setText(text);
+    this.#pointed = null;
+    this.#placeEditor(this.#layout());
+    this.#updateFormulaAssist();
+    this.#controller?.refresh();
+  }
+
+  finishEdit(end: EditEnd) {
+    if (end === 'cancel') {
+      this.#cancelEdit();
+      return;
+    }
+    this.#commitEdit();
+    if (end !== 'stay') this.#advance(end);
+  }
+
+  contains(element: Element): boolean {
+    return this.#elements.container.contains(element);
   }
 
   setFormat(type: FormatType) {
@@ -432,6 +477,10 @@ export class GridView implements GridCommands {
     const dy = (Math.round(rect.top * dpr) - rect.top * dpr) / dpr;
     canvas.style.transform = `translate(${dx}px, ${dy}px)`;
 
+    if (this.#reveal && width > 0 && height > 0) {
+      this.#reveal = false;
+      this.#scrollIntoView(this.#selection.active);
+    }
     // Resizing cleared the canvas, so repaint now rather than show a blank frame.
     this.#render();
   };
@@ -1502,21 +1551,30 @@ export class GridView implements GridCommands {
     this.#beginEdit('enter');
   };
 
-  #beginEdit(mode: 'enter' | 'edit') {
+  /** Starts editing the active cell; `barText` when it's being typed in the formula bar. */
+  #beginEdit(mode: 'enter' | 'edit', barText?: string) {
     const cell = this.#selection.active;
     this.#scrollIntoView(cell);
     const model = this.#model;
-    this.#editor.begin(
-      mode,
-      cell,
-      mode === 'edit'
-        ? editText(model.getInput(cell.row, cell.col), model.formatAt(cell.row, cell.col))
-        : undefined,
-    );
-    this.#editor.element.inputMode = '';
+    const editor = this.#editor;
+    if (barText === undefined) {
+      editor.begin(
+        mode,
+        cell,
+        mode === 'edit'
+          ? editText(model.getInput(cell.row, cell.col), model.formatAt(cell.row, cell.col))
+          : undefined,
+      );
+    } else {
+      // Leave the page's selection (and focus) in the formula bar.
+      editor.begin(mode, cell);
+      editor.setText(barText);
+    }
+    editor.element.inputMode = '';
     this.#placeEditor(this.#layout());
     this.#updateFormulaAssist();
     this.#updateLabel();
+    this.#controller?.refresh();
     this.#scheduleRender();
   }
 
@@ -1528,6 +1586,7 @@ export class GridView implements GridCommands {
     }
     this.#placeEditor(this.#layout());
     this.#updateFormulaAssist();
+    this.#controller?.refresh();
   };
 
   /**
@@ -1579,9 +1638,13 @@ export class GridView implements GridCommands {
     this.#scheduleRender();
   }
 
-  /** Commit when focus moves to something else on the page (not when the window loses focus). */
+  /**
+   * Commit when focus moves to something else on the page (not when the window loses focus), except
+   * the formula bar, where editing carries on.
+   */
   #onFocusOut = (event: FocusEvent) => {
-    if (event.relatedTarget) this.#commitEdit();
+    const to = event.relatedTarget as Element | null;
+    if (to && !to.closest('[data-formula-bar]')) this.#commitEdit();
   };
 
   #endEditor() {
@@ -1590,6 +1653,7 @@ export class GridView implements GridCommands {
     this.#pointed = null;
     this.#suggestionsDismissed = false;
     this.#suggestions.hide();
+    this.#controller?.refresh();
   }
 
   // ---------------------------------------------------------------------------------------------

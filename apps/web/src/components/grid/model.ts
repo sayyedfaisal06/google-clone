@@ -69,6 +69,8 @@ export interface ViewState {
   selection: Selection;
   scrollLeft: number;
   scrollTop: number;
+  /** Scroll the active cell into view when the sheet is next shown (after Go to from elsewhere). */
+  reveal?: boolean;
 }
 
 /**
