@@ -96,6 +96,7 @@ import type { CommentChange } from './comments.ts';
 import {
   checkboxBox,
   chipBoxes,
+  dropdownArrowBox,
   FILTER_BUTTON,
   FILTER_BUTTON_INSET,
   HIDDEN_MARKER,
@@ -1436,11 +1437,13 @@ export class GridView implements GridCommands {
     layout: GridLayout,
     point: Point,
   ): {
-    kind: 'checkbox' | 'dropdown' | 'chip' | 'rating';
+    kind: 'checkbox' | 'dropdown' | 'chip' | 'rating' | 'more';
     cell: CellPosition;
     star?: number;
     /** Which of a dropdown's chips (chip style). */
     chip?: number;
+    /** An arrow-style dropdown's arrow. */
+    arrow?: boolean;
   } | null {
     const hit = layout.hitTest(point.x, point.y);
     if (hit.area !== 'cell') return null;
@@ -1474,17 +1477,27 @@ export class GridView implements GridCommands {
     }
     const style = rule.style ?? 'chip';
     if (style === 'chip') {
-      const chips = chipBoxes(
+      const { chips, more } = chipBoxes(
         this.#chipsAt(rule, hit.row, hit.col),
         box,
         format,
         this.#theme.fontFamily,
+        rule.multiple ?? false,
       );
+      if (more && inside(more)) return { kind: 'more', cell };
       const chip = chips.findIndex(inside);
       return chip === -1 ? null : { kind: 'dropdown', cell, chip };
     }
-    return style === 'arrow' && point.x >= box.x + box.width - 18
-      ? { kind: 'dropdown', cell }
+    // The arrow, with 2px round it.
+    const arrow = style === 'arrow' ? dropdownArrowBox(box, format) : null;
+    return arrow &&
+      inside({
+        x: arrow.x - 2,
+        y: arrow.y - 2,
+        width: arrow.width + 4,
+        height: arrow.height + 4,
+      })
+      ? { kind: 'dropdown', cell, arrow: true }
       : null;
   }
 
@@ -1822,8 +1835,10 @@ export class GridView implements GridCommands {
             if (rule.kind === 'checkbox') found.checkbox = isChecked(rule, value);
             else if (isDropdown(rule)) {
               const style = rule.style ?? 'chip';
-              if (style === 'chip') found.chips = this.#chipsAt(rule, row, col);
-              else if (style === 'arrow') found.dropdown = true;
+              if (style === 'chip') {
+                found.chips = this.#chipsAt(rule, row, col);
+                found.multiple = rule.multiple ?? false;
+              } else if (style === 'arrow') found.dropdown = true;
             }
             if (!isValid(model, validation, row, col, value)) found.invalid = true;
           }
@@ -2142,7 +2157,8 @@ export class GridView implements GridCommands {
     if (control && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
       this.#selectCell(control.cell, false);
       if (control.kind === 'checkbox') this.#toggleCheckboxes();
-      else if (control.kind === 'dropdown') this.#openDropdown();
+      // "⋯" opens the dropdown too, as in Sheets (its chosen options are ticked there).
+      else if (control.kind === 'dropdown' || control.kind === 'more') this.#openDropdown();
       else if (control.kind === 'rating') this.#setRating(control.cell, (control.star ?? 0) + 1);
       else this.#openChip(control.cell);
       return;
@@ -2443,13 +2459,24 @@ export class GridView implements GridCommands {
     const control =
       point && this.#inClientArea(point) ? this.#cellControlAt(this.#layout(), point) : null;
     const next: CellHover | null =
-      control &&
-      control.kind !== 'rating' &&
-      (control.kind !== 'dropdown' || control.chip !== undefined)
-        ? { ...control.cell, chip: control.chip }
+      control && control.kind !== 'rating'
+        ? {
+            ...control.cell,
+            chip: control.chip,
+            more: control.kind === 'more',
+            arrow: control.arrow ?? false,
+          }
         : null;
     const hover = this.#hover;
-    if (hover?.row === next?.row && hover?.col === next?.col && hover?.chip === next?.chip) return;
+    if (
+      hover?.row === next?.row &&
+      hover?.col === next?.col &&
+      hover?.chip === next?.chip &&
+      hover?.more === next?.more &&
+      hover?.arrow === next?.arrow
+    ) {
+      return;
+    }
     this.#hover = next;
     this.#scheduleRender();
   }
