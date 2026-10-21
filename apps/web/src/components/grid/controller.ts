@@ -26,8 +26,27 @@ export interface FormulaSession {
   pointed: { start: number; end: number } | null;
 }
 
+/** Where someone has selected on a sheet (by gid): the active cell (or its merge) and the range. */
+export interface SheetSelection {
+  sheet: number;
+  active: CellRange;
+  range: CellRange;
+}
+
+/** Someone else's selection, shown on the grid in their colour (see SyncClient). */
+export interface CollaboratorSelection extends SheetSelection {
+  name: string;
+  color: string;
+}
+
 /** Side panels that can be open next to the grid. */
-export type Panel = 'conditional-formatting' | 'named-ranges' | 'data-validation' | 'chart';
+export type Panel =
+  | 'conditional-formatting'
+  | 'named-ranges'
+  | 'data-validation'
+  | 'chart'
+  | 'comments'
+  | 'version-history';
 
 /** What the toolbar and formula bar show for the current selection. */
 export interface ToolbarState {
@@ -75,6 +94,7 @@ export interface GridCommands {
   redo(): void;
   editNote(): void;
   deleteNote(): void;
+  insertComment(): void;
   insertCheckbox(): void;
   insertDropdown(): void;
   setValidations(validations: Validation[]): void;
@@ -91,6 +111,8 @@ export interface GridCommands {
   select(range: CellRange): void;
   /** The selection's current range. */
   selectionRange(): CellRange;
+  /** The active cell, or the merged cell it's in. */
+  activeRange(): CellRange;
   /** Edits the active cell from the formula bar, showing `text` in the cell too. */
   editFromBar(text: string): void;
   finishEdit(end: EditEnd): void;
@@ -130,6 +152,7 @@ export class GridController {
   #chartId: number | null = null;
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
+  #collaborators: readonly CollaboratorSelection[] = [];
   readonly #listeners = new Set<() => void>();
 
   constructor(workbook: Workbook) {
@@ -164,6 +187,24 @@ export class GridController {
   }
 
   getState = (): ToolbarState => this.#state;
+
+  /** Where this session has selected, for others to see (null when no grid is showing). */
+  selection(): SheetSelection | null {
+    const grid = this.#grid;
+    if (!grid) return null;
+    const sheet = this.#workbook.activeSheet.gid;
+    return { sheet, active: grid.activeRange(), range: grid.selectionRange() };
+  }
+
+  /** Others' selections, drawn by the grid showing their sheet. */
+  get collaborators(): readonly CollaboratorSelection[] {
+    return this.#collaborators;
+  }
+
+  setCollaborators(collaborators: readonly CollaboratorSelection[]) {
+    this.#collaborators = collaborators;
+    for (const listener of this.#listeners) listener();
+  }
 
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
@@ -224,6 +265,11 @@ export class GridController {
   deleteNote() {
     this.#grid?.deleteNote();
     this.#grid?.focus();
+  }
+
+  /** Insert > Comment: opens the active cell's comments to write one. */
+  insertComment() {
+    this.#grid?.insertComment();
   }
 
   insertCheckbox() {

@@ -37,12 +37,29 @@ The server listens on `http://localhost:4000` by default. `GET /health` returns 
 | Errors            | Throw `HttpError` from handlers; consistent JSON error shape; 5xx details hidden in production |
 | Graceful shutdown | Drains connections on `SIGTERM`/`SIGINT`, force-exits after `SHUTDOWN_TIMEOUT_MS`              |
 | Proxy support     | `TRUST_PROXY` hop count so client IPs and rate limiting work behind a load balancer            |
+| Storage           | SQLite through `node:sqlite`, in the file at `DATABASE_PATH` (`:memory:` for none)             |
 
 Error responses look like:
 
 ```json
 { "error": { "message": "Route GET /nope not found", "code": "NOT_FOUND", "requestId": "…" } }
 ```
+
+## Spreadsheets API
+
+Under `/api/spreadsheets`, with its own rate limit (`API_RATE_LIMIT_MAX` per minute) and body limit (`API_BODY_LIMIT`), since saves come often and snapshots can be large. The server doesn't read spreadsheets: it orders clients' changes into revisions and keeps the snapshots they upload (see `src/spreadsheets/`).
+
+| Route                          | What it does                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------ |
+| `GET /`, `POST /`              | List spreadsheets (latest first), create one                                   |
+| `GET /:id`                     | Load one: its latest snapshot and the changes saved since                      |
+| `PATCH /:id`, `DELETE /:id`    | Rename, delete                                                                 |
+| `POST /:id/save`               | Save bundles of changes on top of `baseRevision`; `409` if someone saved first |
+| `GET /:id/events`              | Server-Sent Events: saved changes (event id = revision), title, presence       |
+| `POST /:id/presence`           | Tell the others where this session has selected                                |
+| `PUT /:id/snapshot`            | Upload the spreadsheet as of a revision; adds a version every 10 minutes       |
+| `GET`/`POST /:id/versions`     | List versions, name the current one                                            |
+| `GET /:id/versions/:versionId` | A version's snapshot                                                           |
 
 ## Adding routes
 

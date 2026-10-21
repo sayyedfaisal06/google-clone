@@ -1,6 +1,8 @@
 import { MAX_CLIPBOARD_CELLS } from './constants.ts';
 import { fillLine } from './fill.ts';
 import { compactFormat, DECIMAL_FORMATS, decimalsOf } from './format.ts';
+import type { SheetChart } from './chart-data.ts';
+import type { ConditionalFormat } from './conditional.ts';
 import type { Border, CellBorders, CellFormat } from './format.ts';
 import { Formula } from './formula/formula.ts';
 import { moveReferences, remapFormula, shiftFormula } from './formula/references.ts';
@@ -12,6 +14,7 @@ import type {
   Edit,
   FormatChange,
   NoteChange,
+  SheetFilter,
   SheetModel,
 } from './model.ts';
 import { generalNumber } from './number-text.ts';
@@ -19,6 +22,7 @@ import { containsCell, intersects, rangeOf, unionRange } from './selection.ts';
 import type { CellPosition, CellRange } from './selection.ts';
 import { lineMap, mapRange, mapSpan } from './structure.ts';
 import type { StructureChange } from './structure.ts';
+import type { Validation } from './validation.ts';
 import type { Step } from './workbook.ts';
 
 /*
@@ -421,6 +425,145 @@ function range(from: number, to: number): number[] {
 }
 
 /**
+ * What the lines a deletion removes hold (cells, formats, sizes, hidden flags, notes, comments), to
+ * restore on undo.
+ */
+export function clearedLines(sheet: SheetModel, change: StructureChange): Edit | undefined {
+  if (change.kind !== 'delete') return undefined;
+  const { axis } = change;
+  const last = change.index + change.count - 1;
+  const lines: CellRange =
+    axis === 'rows'
+      ? { top: change.index, bottom: last, left: 0, right: sheet.columnCount - 1 }
+      : { top: 0, bottom: sheet.rowCount - 1, left: change.index, right: last };
+  const builder = new EditBuilder(sheet);
+  for (const [row, col] of sheet.cellsIn(lines)) builder.setInput(row, col, null);
+  for (const [row, col] of sheet.formatsIn(lines)) builder.setFormat(row, col, undefined);
+  const sizes = [];
+  const hidden = [];
+  for (let index = change.index; index <= last; index++) {
+    const size = sheet.sizeOverride(axis, index);
+    if (size !== undefined) sizes.push({ axis, index, before: size, after: undefined });
+    if (sheet.isHidden(axis, index)) hidden.push({ axis, index, before: true, after: false });
+  }
+  const notes = [...sheet.notesIn(lines)].map(([row, col, note]) => ({
+    row,
+    col,
+    before: note,
+    after: undefined,
+  }));
+  const threads = [...sheet.commentsIn(lines)].map(([row, col, thread]) => ({
+    row,
+    col,
+    before: thread,
+    after: undefined,
+  }));
+  return builder.build({ sizes, hidden, notes, threads }) ?? undefined;
+}
+
+/*
+ * Where a sheet's merges, rules, charts, frozen lines and filter go when rows or columns are
+ * inserted, deleted or moved (for structureEdits, and for rebasing edits not yet saved).
+ */
+
+export function mapMerges(merges: readonly CellRange[], change: StructureChange): CellRange[] {
+  const map = lineMap(change);
+  const size = (range: CellRange) =>
+    change.axis === 'rows' ? range.bottom - range.top : range.right - range.left;
+  return merges.flatMap((merge) => {
+    const mapped = mapRange(merge, change.axis, map);
+    // A merge stays whole: one split by a move, or reduced to a single cell, goes.
+    if (!mapped || (change.kind === 'move' && size(mapped) !== size(merge))) return [];
+    return mapped.top === mapped.bottom && mapped.left === mapped.right ? [] : [mapped];
+  });
+}
+
+/** `sheetName`: the sheet's name, for the references in custom-formula rules. */
+export function mapConditionalFormats(
+  formats: readonly ConditionalFormat[],
+  change: StructureChange,
+  sheetName: string,
+): ConditionalFormat[] {
+  const { axis } = change;
+  const map = lineMap(change);
+  return formats.flatMap((format) => {
+    const ranges = format.ranges.flatMap((range) => mapRange(range, axis, map) ?? []);
+    if (ranges.length === 0) return [];
+    const { rule } = format;
+    return [
+      {
+        ...format,
+        ranges,
+        rule:
+          rule.kind === 'condition'
+            ? {
+                ...rule,
+                values: rule.values.map((v) => remapFormula(v, sheetName, sheetName, axis, map)),
+              }
+            : rule,
+      },
+    ];
+  });
+}
+
+export function mapValidations(
+  validations: readonly Validation[],
+  change: StructureChange,
+): Validation[] {
+  const map = lineMap(change);
+  return validations.flatMap((validation) => {
+    const ranges = validation.ranges.flatMap((range) => mapRange(range, change.axis, map) ?? []);
+    return ranges.length > 0 ? [{ ...validation, ranges }] : [];
+  });
+}
+
+/** Charts keep their data (what survives of it) and stay by their cell. */
+export function mapCharts(charts: readonly SheetChart[], change: StructureChange): SheetChart[] {
+  const { axis } = change;
+  const map = lineMap(change);
+  return charts.flatMap((chart) => {
+    const range = mapRange(chart.range, axis, map);
+    if (!range) return [];
+    const at = axis === 'rows' ? chart.anchor.row : chart.anchor.col;
+    const moved = mapSpan(map, at, at)?.[0] ?? map(at - 1) ?? at;
+    const anchor =
+      axis === 'rows' ? { ...chart.anchor, row: moved } : { ...chart.anchor, col: moved };
+    return [{ ...chart, range, anchor }];
+  });
+}
+
+/** Frozen rows and columns: inserting inside them adds to them, deleting them takes away. */
+export function mapFrozen(frozen: [number, number], change: StructureChange): [number, number] {
+  const count = change.axis === 'rows' ? frozen[0] : frozen[1];
+  const after =
+    change.kind === 'insert' && change.index < count
+      ? count + change.count
+      : change.kind === 'delete'
+        ? count - Math.max(0, Math.min(count, change.index + change.count) - change.index)
+        : count;
+  return change.axis === 'rows' ? [after, frozen[1]] : [frozen[0], after];
+}
+
+/** The filter's range follows, as do its columns' hidden values. */
+export function mapFilter(filter: SheetFilter | null, change: StructureChange): SheetFilter | null {
+  const map = lineMap(change);
+  const range = filter && mapRange(filter.range, change.axis, map);
+  if (!filter || !range) return null;
+  return {
+    range,
+    hidden:
+      change.axis === 'rows'
+        ? filter.hidden
+        : Object.fromEntries(
+            Object.entries(filter.hidden).flatMap(([col, values]) => {
+              const to = map(Number(col));
+              return to === null ? [] : [[to, values]];
+            }),
+          ),
+  };
+}
+
+/**
  * The workbook step for inserting, deleting or moving rows or columns of `sheet`: the lines'
  * contents, sizes and hidden flags move (deleted ones are kept for undo), and so do merges,
  * conditional formatting and frozen lines, and every formula in the workbook that refers to them.
@@ -435,33 +578,6 @@ export function structureEdits(
   const map = lineMap(change);
   const edits: Step['edits'] = [];
   const along = (row: number, col: number) => (axis === 'rows' ? row : col);
-
-  // What deleted lines hold, to restore on undo.
-  let cleared: Edit | undefined;
-  if (change.kind === 'delete') {
-    const last = change.index + change.count - 1;
-    const lines: CellRange =
-      axis === 'rows'
-        ? { top: change.index, bottom: last, left: 0, right: sheet.columnCount - 1 }
-        : { top: 0, bottom: sheet.rowCount - 1, left: change.index, right: last };
-    const builder = new EditBuilder(sheet);
-    for (const [row, col] of sheet.cellsIn(lines)) builder.setInput(row, col, null);
-    for (const [row, col] of sheet.formatsIn(lines)) builder.setFormat(row, col, undefined);
-    const sizes = [];
-    const hidden = [];
-    for (let index = change.index; index <= last; index++) {
-      const size = sheet.sizeOverride(axis, index);
-      if (size !== undefined) sizes.push({ axis, index, before: size, after: undefined });
-      if (sheet.isHidden(axis, index)) hidden.push({ axis, index, before: true, after: false });
-    }
-    const notes = [...sheet.notesIn(lines)].map(([row, col, note]) => ({
-      row,
-      col,
-      before: note,
-      after: undefined,
-    }));
-    cleared = builder.build({ sizes, hidden, notes }) ?? undefined;
-  }
 
   for (const target of sheet.workbook.sheets) {
     const cells = [];
@@ -483,89 +599,26 @@ export function structureEdits(
       if (cells.length > 0) edits.push({ sheet: target, edit: { cells } });
       continue;
     }
-
-    const size = (range: CellRange) =>
-      axis === 'rows' ? range.bottom - range.top : range.right - range.left;
-    const merges = sheet.merges.flatMap((merge) => {
-      const mapped = mapRange(merge, axis, map);
-      // A merge stays whole: one split by a move, or reduced to a single cell, goes.
-      if (!mapped || (change.kind === 'move' && size(mapped) !== size(merge))) return [];
-      return mapped.top === mapped.bottom && mapped.left === mapped.right ? [] : [mapped];
-    });
-    const conditionalFormats = sheet.conditionalFormats.flatMap((format) => {
-      const ranges = format.ranges.flatMap((range) => mapRange(range, axis, map) ?? []);
-      if (ranges.length === 0) return [];
-      const { rule } = format;
-      return [
-        {
-          ...format,
-          ranges,
-          rule:
-            rule.kind === 'condition'
-              ? {
-                  ...rule,
-                  values: rule.values.map((v) =>
-                    remapFormula(v, sheet.name, sheet.name, axis, map),
-                  ),
-                }
-              : rule,
-        },
-      ];
-    });
-    const validations = sheet.validations.flatMap((validation) => {
-      const ranges = validation.ranges.flatMap((range) => mapRange(range, axis, map) ?? []);
-      return ranges.length > 0 ? [{ ...validation, ranges }] : [];
-    });
-    // Charts keep their data (what survives of it) and stay by their cell.
-    const charts = sheet.charts.flatMap((chart) => {
-      const range = mapRange(chart.range, axis, map);
-      if (!range) return [];
-      const at = axis === 'rows' ? chart.anchor.row : chart.anchor.col;
-      const moved = mapSpan(map, at, at)?.[0] ?? map(at - 1) ?? at;
-      const anchor =
-        axis === 'rows' ? { ...chart.anchor, row: moved } : { ...chart.anchor, col: moved };
-      return [{ ...chart, range, anchor }];
-    });
-    const frozenBefore: [number, number] = [sheet.frozenRows, sheet.frozenColumns];
-    const frozen = axis === 'rows' ? sheet.frozenRows : sheet.frozenColumns;
-    const frozenAfter =
-      change.kind === 'insert' && change.index < frozen
-        ? frozen + change.count
-        : change.kind === 'delete'
-          ? frozen - Math.max(0, Math.min(frozen, change.index + change.count) - change.index)
-          : frozen;
-    // The filter's range follows, as do its columns' hidden values.
-    const filter = sheet.filter;
-    const filterRange = filter && mapRange(filter.range, axis, map);
-    const filterAfter =
-      filter && filterRange
-        ? {
-            range: filterRange,
-            hidden:
-              axis === 'rows'
-                ? filter.hidden
-                : Object.fromEntries(
-                    Object.entries(filter.hidden).flatMap(([col, values]) => {
-                      const to = map(Number(col));
-                      return to === null ? [] : [[to, values]];
-                    }),
-                  ),
-          }
-        : null;
+    const frozen: [number, number] = [sheet.frozenRows, sheet.frozenColumns];
     edits.unshift({
       sheet,
       edit: {
-        structure: { ...change, cleared },
-        filter: filter ? { before: filter, after: filterAfter } : undefined,
+        structure: { ...change, cleared: clearedLines(sheet, change) },
+        filter: sheet.filter
+          ? { before: sheet.filter, after: mapFilter(sheet.filter, change) }
+          : undefined,
         cells,
-        merges: { before: [...sheet.merges], after: merges },
-        conditionalFormats: { before: [...sheet.conditionalFormats], after: conditionalFormats },
-        validations: { before: [...sheet.validations], after: validations },
-        charts: { before: [...sheet.charts], after: charts },
-        frozen: {
-          before: frozenBefore,
-          after: axis === 'rows' ? [frozenAfter, frozenBefore[1]] : [frozenBefore[0], frozenAfter],
+        merges: { before: [...sheet.merges], after: mapMerges(sheet.merges, change) },
+        conditionalFormats: {
+          before: [...sheet.conditionalFormats],
+          after: mapConditionalFormats(sheet.conditionalFormats, change, sheet.name),
         },
+        validations: {
+          before: [...sheet.validations],
+          after: mapValidations(sheet.validations, change),
+        },
+        charts: { before: [...sheet.charts], after: mapCharts(sheet.charts, change) },
+        frozen: { before: frozen, after: mapFrozen(frozen, change) },
         range: select,
       },
     });

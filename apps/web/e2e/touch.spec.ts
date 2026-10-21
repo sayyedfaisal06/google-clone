@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 
-import { activeCell, cell, cellPoint } from './grid.ts';
+import { activeCell, cell, cellPoint, openNewSpreadsheet } from './grid.ts';
 
 /** A one-finger drag through Chrome DevTools touch events (Playwright has no touch-drag API). */
 async function touchDrag(page: Page, from: { x: number; y: number }, to: { x: number; y: number }) {
@@ -20,7 +20,7 @@ async function touchDrag(page: Page, from: { x: number; y: number }, to: { x: nu
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.goto('/');
+  await openNewSpreadsheet(page);
   // Close the sidebar to make room on a phone screen.
   await page.getByRole('button', { name: 'Close sidebar' }).tap();
   // Wait for the sidebar's close animation, so cell positions are final.

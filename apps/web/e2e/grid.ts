@@ -6,6 +6,9 @@ import type { Locator, Page } from '@playwright/test';
  * read from the grid's accessible mirror (what a screen reader gets), which lists visible cells.
  */
 
+/** The API server the tests use (started by playwright.config.ts, keeping data in memory). */
+export const API_PORT = 4175;
+
 const HEADER_WIDTH = 46;
 const HEADER_HEIGHT = 24;
 const ROW_HEIGHT = 21;
@@ -19,8 +22,17 @@ export function parse(address: string): { row: number; col: number } {
   return { row: Number(match[2]) - 1, col: col - 1 };
 }
 
+/** Opens a new, empty spreadsheet (one per test, so tests running at once don't meet). */
+export async function openNewSpreadsheet(page: Page) {
+  const response = await page.request.post(`http://localhost:${API_PORT}/api/spreadsheets`, {
+    data: {},
+  });
+  const { id } = (await response.json()) as { id: string };
+  await page.goto(`/spreadsheets/d/${id}/edit`);
+}
+
 export async function openSheet(page: Page) {
-  await page.goto('/');
+  await openNewSpreadsheet(page);
   await expect(page.locator('canvas')).toBeVisible();
   await expect(activeCell(page)).toHaveAttribute('aria-label', /^Cell A1/);
 }

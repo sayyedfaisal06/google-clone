@@ -9,10 +9,12 @@ import {
 } from './constants.ts';
 import { alignmentOf, formatValue, numberFormat } from './format.ts';
 import type { SheetChart } from './chart-data.ts';
+import { changeThread } from './comments.ts';
+import type { CommentChange, CommentThread } from './comments.ts';
 import type { ConditionalFormat } from './conditional.ts';
 import type { Validation } from './validation.ts';
 import type { Alignment, CellFormat } from './format.ts';
-import type { Formula } from './formula/formula.ts';
+import { Formula } from './formula/formula.ts';
 import type { Value } from './formula/values.ts';
 import type { CellRange, Selection } from './selection.ts';
 import { AxisSizes } from './sizes.ts';
@@ -47,6 +49,14 @@ export interface NoteChange {
   after: string | undefined;
 }
 
+/** A cell's comment thread set outright (rows deleted with comments in them, and their undo). */
+export interface ThreadChange {
+  row: number;
+  col: number;
+  before: CommentThread | undefined;
+  after: CommentThread | undefined;
+}
+
 export interface SizeChange {
   axis: Axis;
   index: number;
@@ -75,6 +85,7 @@ export interface Edit {
   cells?: CellChange[];
   formats?: FormatChange[];
   notes?: NoteChange[];
+  threads?: ThreadChange[];
   sizes?: SizeChange[];
   hidden?: HiddenChange[];
   merges?: { before: CellRange[]; after: CellRange[] };
@@ -96,6 +107,37 @@ export interface CellDisplay {
   align: Alignment;
 }
 
+/** A cell's input as JSON: a formula as `{ f: text }`. */
+export type InputJson = null | number | string | boolean | { f: string };
+
+export function inputToJson(input: CellInput | null): InputJson {
+  return input !== null && typeof input === 'object' ? { f: input.text } : input;
+}
+
+export function inputFromJson(json: InputJson): CellInput | null {
+  return json !== null && typeof json === 'object' ? new Formula(json.f) : json;
+}
+
+/** A sheet as JSON: everything in it, as saved on the server and in versions. */
+export interface SheetSnapshot {
+  gid: number;
+  name: string;
+  rowCount: number;
+  columnCount: number;
+  frozen: [number, number];
+  cells: [number, number, InputJson][];
+  formats: [number, number, CellFormat][];
+  notes: [number, number, string][];
+  comments: [number, number, CommentThread][];
+  sizes: Record<Axis, [number, number][]>;
+  hidden: Record<Axis, number[]>;
+  merges: CellRange[];
+  conditionalFormats: ConditionalFormat[];
+  validations: Validation[];
+  charts: SheetChart[];
+  filter: SheetFilter | null;
+}
+
 /** Scroll position and selection, kept so a sheet looks the same when you switch back to it. */
 export interface ViewState {
   selection: Selection;
@@ -112,7 +154,13 @@ export interface ViewState {
  */
 export class SheetModel {
   readonly workbook: Workbook;
+  /** Identifies the sheet in this session (cache keys); see `gid` for the lasting one. */
   readonly id: number;
+  /**
+   * The sheet's lasting id, the same in every session and in saved data (Sheets' "gid", seen in
+   * URLs as `#gid=…`): 0 for the first sheet, random for the others.
+   */
+  readonly gid: number;
   /** Changed through the workbook (Workbook.renameSheet), which keeps formulas pointing at it. */
   name: string;
   rowCount = 1000;
@@ -127,10 +175,12 @@ export class SheetModel {
   readonly #formats = new Map<number, Map<number, CellFormat>>();
   /** Cell notes (Insert > Note), by row then column. */
   readonly #notes = new Map<number, Map<number, string>>();
-  readonly #sizes: Record<Axis, Map<number, number>> = { rows: new Map(), columns: new Map() };
+  /** Comment threads, by row then column. */
+  readonly #comments = new Map<number, Map<number, CommentThread>>();
+  #sizes: Record<Axis, Map<number, number>> = { rows: new Map(), columns: new Map() };
   /** Heights rows need for their text (bigger fonts, line breaks, wrapping), where over the default. */
   readonly #autoHeights = new Map<number, number>();
-  readonly #hidden: Record<Axis, Set<number>> = { rows: new Set(), columns: new Set() };
+  #hidden: Record<Axis, Set<number>> = { rows: new Set(), columns: new Set() };
   #merges: CellRange[] = [];
   #conditionalFormats: ConditionalFormat[] = [];
   #validations: Validation[] = [];
@@ -142,15 +192,102 @@ export class SheetModel {
   #rows: AxisSizes | null = null;
   #columns: AxisSizes | null = null;
 
-  constructor(workbook: Workbook, id: number, name: string) {
+  constructor(workbook: Workbook, id: number, gid: number, name: string) {
     this.workbook = workbook;
     this.id = id;
+    this.gid = gid;
     this.name = name;
   }
 
+  /** Everything in the sheet, as JSON. */
+  toSnapshot(): SheetSnapshot {
+    const entries = <T>(map: Map<number, Map<number, T>>) =>
+      [...map].flatMap(([row, cols]) =>
+        [...cols].map(([col, value]) => [row, col, value] as [number, number, T]),
+      );
+    return {
+      gid: this.gid,
+      name: this.name,
+      rowCount: this.rowCount,
+      columnCount: this.columnCount,
+      frozen: [this.frozenRows, this.frozenColumns],
+      cells: entries(this.#cells).map(([row, col, input]) => [row, col, inputToJson(input)]),
+      formats: entries(this.#formats),
+      notes: entries(this.#notes),
+      comments: entries(this.#comments),
+      sizes: { rows: [...this.#sizes.rows], columns: [...this.#sizes.columns] },
+      hidden: { rows: [...this.#hidden.rows], columns: [...this.#hidden.columns] },
+      merges: this.#merges,
+      conditionalFormats: this.#conditionalFormats,
+      validations: this.#validations,
+      charts: this.#charts,
+      filter: this.#filter,
+    };
+  }
+
+  /** A sheet made from a snapshot (for loading, versions and sheets other people add). */
+  static fromSnapshot(workbook: Workbook, id: number, snapshot: SheetSnapshot): SheetModel {
+    const sheet = new SheetModel(workbook, id, snapshot.gid, snapshot.name);
+    sheet.load(snapshot);
+    return sheet;
+  }
+
+  /**
+   * Replaces everything in the sheet with a snapshot of it (restoring a version), keeping this
+   * model, so a grid showing it stays where it is. The workbook recalculates formulas.
+   */
+  load(snapshot: SheetSnapshot) {
+    this.name = snapshot.name;
+    this.rowCount = snapshot.rowCount;
+    this.columnCount = snapshot.columnCount;
+    [this.frozenRows, this.frozenColumns] = snapshot.frozen;
+    for (const map of [this.#cells, this.#formats, this.#notes, this.#comments]) map.clear();
+    this.#autoHeights.clear();
+    this.#filtered.clear();
+    for (const [row, col, input] of snapshot.cells) {
+      setIn(this.#cells, row, col, inputFromJson(input) ?? undefined);
+    }
+    for (const [row, col, format] of snapshot.formats) setIn(this.#formats, row, col, format);
+    for (const [row, col, note] of snapshot.notes) setIn(this.#notes, row, col, note);
+    for (const [row, col, thread] of snapshot.comments ?? [])
+      setIn(this.#comments, row, col, thread);
+    for (const axis of ['rows', 'columns'] as const) {
+      this.#sizes[axis] = new Map(snapshot.sizes[axis]);
+      this.#hidden[axis] = new Set(snapshot.hidden[axis]);
+    }
+    this.#merges = snapshot.merges;
+    this.#conditionalFormats = snapshot.conditionalFormats;
+    this.#validations = snapshot.validations;
+    this.#charts = snapshot.charts;
+    this.#filter = snapshot.filter;
+    this.#rows = null;
+    this.#columns = null;
+    this.#fitRows(this.#cells.keys());
+    this.#refilter();
+  }
+
+  commentAt(row: number, col: number): CommentThread | undefined {
+    return this.#comments.get(row)?.get(col);
+  }
+
+  /** Every cell with a comment thread inside `range`. */
+  *commentsIn(range: CellRange): Generator<[number, number, CommentThread]> {
+    for (const [row, cols] of this.#comments) {
+      if (row < range.top || row > range.bottom) continue;
+      for (const [col, thread] of cols) {
+        if (col >= range.left && col <= range.right) yield [row, col, thread];
+      }
+    }
+  }
+
+  /** Changes a cell's comment thread (not undoable; through Workbook.changeComment). */
+  changeComment(row: number, col: number, change: CommentChange) {
+    setIn(this.#comments, row, col, changeThread(this.commentAt(row, col), change));
+  }
+
   /** A new sheet with a copy of this one's contents, formats, sizes, merges, rules and frozen lines. */
-  duplicate(id: number, name: string): SheetModel {
-    const copy = new SheetModel(this.workbook, id, name);
+  duplicate(id: number, gid: number, name: string): SheetModel {
+    const copy = new SheetModel(this.workbook, id, gid, name);
     copy.rowCount = this.rowCount;
     copy.columnCount = this.columnCount;
     copy.frozenRows = this.frozenRows;
@@ -433,6 +570,7 @@ export class SheetModel {
       remapKeys(this.#cells, lines);
       remapKeys(this.#formats, lines);
       remapKeys(this.#notes, lines);
+      remapKeys(this.#comments, lines);
       remapKeys(this.#autoHeights, lines);
       this.rowCount = Math.max(1, Math.min(MAX_ROWS, this.rowCount + delta));
       this.#rows = null;
@@ -440,6 +578,7 @@ export class SheetModel {
       for (const cols of this.#cells.values()) remapKeys(cols, lines);
       for (const cols of this.#formats.values()) remapKeys(cols, lines);
       for (const cols of this.#notes.values()) remapKeys(cols, lines);
+      for (const cols of this.#comments.values()) remapKeys(cols, lines);
       this.columnCount = Math.max(1, Math.min(MAX_COLUMNS, this.columnCount + delta));
       this.#columns = null;
     }
@@ -460,6 +599,9 @@ export class SheetModel {
     }
     for (const change of edit.notes ?? []) {
       setIn(this.#notes, change.row, change.col, change[side]);
+    }
+    for (const change of edit.threads ?? []) {
+      setIn(this.#comments, change.row, change.col, change[side]);
     }
     const resizedColumns = new Set<number>();
     for (const change of edit.sizes ?? []) {

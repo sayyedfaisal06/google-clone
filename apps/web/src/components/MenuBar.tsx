@@ -29,8 +29,9 @@ const ZOOMS = [0.5, 0.75, 0.9, 1, 1.25, 1.5, 2];
 
 /** The commands each menu shows (they act on the shown sheet's grid through the controller). */
 function useMenus(importFile: () => void): Menu[] {
-  const { workbook, controller } = useWorkbook();
+  const { workbook, controller, sync } = useWorkbook();
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
+  const { title } = useSyncExternalStore(sync.subscribe, sync.getState);
   const disabled = !state.active;
   const command = (label: string, action: () => void, shortcut?: string): MenuCommand => ({
     label,
@@ -44,9 +45,11 @@ function useMenus(importFile: () => void): Menu[] {
       items: [
         command('Import…', importFile),
         'separator',
+        command('Version history', () => controller.openPanel('version-history')),
+        'separator',
         command('Download as Excel (.xlsx)', () => {
           writeXlsx(workbook)
-            .then((blob) => download(blob, 'Spreadsheet.xlsx'))
+            .then((blob) => download(blob, `${title}.xlsx`))
             .catch(() => controller.showMessage("The file couldn't be made."));
         }),
         command('Download as CSV (this sheet)', () => {
@@ -94,6 +97,7 @@ function useMenus(importFile: () => void): Menu[] {
         command('Checkbox', () => controller.insertCheckbox()),
         command('Dropdown', () => controller.insertDropdown()),
         'separator',
+        command('Comment', () => controller.insertComment(), IS_MAC ? '⌘⌥M' : 'Ctrl+Alt+M'),
         command('Note', () => controller.editNote(), IS_MAC ? '⇧F2' : 'Shift+F2'),
       ],
     },

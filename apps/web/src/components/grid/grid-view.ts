@@ -77,9 +77,12 @@ import {
   stepCell,
 } from './navigation.ts';
 import type { Direction, NavContext } from './navigation.ts';
-import { SelectionOverlays } from './overlays.ts';
+import { cellCorner, SelectionOverlays } from './overlays.ts';
 import type { OverlayReference } from './overlays.ts';
 import { NoteBox } from './note-box.ts';
+import { currentUser } from '../../lib/user.ts';
+import { CommentCard } from './comment-card.ts';
+import type { CommentChange } from './comments.ts';
 import { FILTER_BUTTON, FILTER_BUTTON_INSET, HIDDEN_MARKER, paintGrid } from './render.ts';
 import type { CellMarks } from './render.ts';
 import {
@@ -242,6 +245,11 @@ export class GridView implements GridCommands {
   readonly #conditional: ConditionalStyles;
   readonly #filterMenu: FilterMenu;
   readonly #noteBox: NoteBox;
+  readonly #commentCard: CommentCard;
+  /** The cell (`row:col`) a comment is being started on (Insert > Comment), to open the card. */
+  #commenting: string | null = null;
+  /** Focus the comment card's box when it next shows. */
+  #focusComment = false;
   readonly #charts: ChartLayer;
   #selectedChart: number | null = null;
   /** Counts the sheet's changes, so charts redraw only when it changes. */
@@ -321,6 +329,7 @@ export class GridView implements GridCommands {
     this.#conditional = new ConditionalStyles(model);
     this.#filterMenu = new FilterMenu(elements.container, () => this.focus());
     this.#noteBox = new NoteBox(elements.container, () => this.focus());
+    this.#commentCard = new CommentCard(elements.container);
     this.#charts = new ChartLayer(elements.container, {
       select: (id) => {
         this.#selectedChart = id;
@@ -423,6 +432,7 @@ export class GridView implements GridCommands {
     this.#menu.close(false);
     this.#filterMenu.close(false);
     this.#noteBox.hide();
+    this.#commentCard.hide();
     this.#charts.destroy();
     this.#dropdown.close(false);
     clearTimeout(this.#toastTimer);
@@ -492,6 +502,10 @@ export class GridView implements GridCommands {
 
   selectionRange(): CellRange {
     return currentRange(this.#selection);
+  }
+
+  activeRange(): CellRange {
+    return this.#activeRange();
   }
 
   contains(element: Element): boolean {
@@ -740,6 +754,85 @@ export class GridView implements GridCommands {
 
   deleteNote() {
     this.#setNote(this.#selection.active, undefined);
+  }
+
+  /** Insert > Comment (Ctrl+Alt+M): opens the active cell's comments, to write one. */
+  insertComment() {
+    const { active } = this.#selection;
+    this.#scrollIntoView(active);
+    this.#commenting = `${active.row}:${active.col}`;
+    this.#focusComment = true;
+    this.#scheduleRender();
+  }
+
+  /**
+   * Shows the active cell's comments by it (if it has an open thread, or one is being started),
+   * as in Sheets, and keeps the card by the cell as the grid scrolls.
+   */
+  #updateCommentCard(layout: GridLayout) {
+    const card = this.#commentCard;
+    const { active } = this.#selection;
+    const key = `${active.row}:${active.col}`;
+    if (this.#commenting !== key) this.#commenting = null;
+    const model = this.#model;
+    const thread = model.commentAt(active.row, active.col);
+    const shown =
+      this.#editor.mode === 'idle' &&
+      (this.#commenting === key ||
+        (thread !== undefined && !thread.resolved) ||
+        (card.key === key && card.composing));
+    const range = this.#activeRange();
+    const corner = shown ? cellCorner(layout, range.top, range.right, 'bottom-right') : null;
+    if (!corner) {
+      card.hide();
+      return;
+    }
+    const change = (row: number, col: number) => (comment: CommentChange) =>
+      model.workbook.changeComment(model, row, col, comment);
+    const at = change(active.row, active.col);
+    card.show(
+      key,
+      thread,
+      `Comments on ${cellAddress(active)}`,
+      {
+        post: (text) => {
+          const user = currentUser();
+          const current = model.commentAt(active.row, active.col);
+          const id = current?.id ?? crypto.randomUUID();
+          const message = {
+            id: crypto.randomUUID(),
+            authorId: user.id,
+            authorName: user.name,
+            text,
+            time: Date.now(),
+          };
+          at({ kind: 'add', thread: id, message });
+          // Writing on a resolved thread opens it again.
+          if (current?.resolved) at({ kind: 'resolve', thread: id, resolved: false });
+        },
+        resolve: () => {
+          const current = model.commentAt(active.row, active.col);
+          if (current) at({ kind: 'resolve', thread: current.id, resolved: true });
+          this.#commenting = null;
+          this.focus();
+        },
+        remove: (message) => {
+          const current = model.commentAt(active.row, active.col);
+          if (current) at({ kind: 'delete', thread: current.id, message: message.id });
+          if (current?.messages[0]?.id === message.id) this.focus();
+        },
+        close: () => {
+          this.#commenting = null;
+          card.hide();
+          this.focus();
+        },
+      },
+      this.#focusComment,
+    );
+    this.#focusComment = false;
+    const zoom = this.#zoom;
+    const top = layout.paneY(range.top, range.top >= layout.frozenRows);
+    card.place(corner.x * zoom + 6, top * zoom);
   }
 
   #setNote(cell: CellPosition, note: string | undefined) {
@@ -1138,6 +1231,9 @@ export class GridView implements GridCommands {
       moveRange:
         drag?.kind === 'move' && !rangesEqual(drag.target, drag.source) ? drag.target : null,
       references: this.#overlayReferences(),
+      collaborators: (this.#controller?.collaborators ?? []).filter(
+        (other) => other.sheet === model.gid,
+      ),
     });
     this.#controls.update(
       layout,
@@ -1145,6 +1241,7 @@ export class GridView implements GridCommands {
       this.#editor.mode !== 'idle' ? 'none' : this.#touchMode ? 'touch' : 'mouse',
     );
     if (this.#editor.cell) this.#placeEditor(layout);
+    this.#updateCommentCard(layout);
     this.#charts.update(layout, model, this.#selectedChart, this.#zoom, this.#version);
     this.#mirror.scheduleUpdate(() => this.#mirrorSnapshot(layout));
     this.#growIfNearEnd(layout);
@@ -1172,6 +1269,9 @@ export class GridView implements GridCommands {
       return found;
     };
     for (const [row, col] of model.notesIn(range)) mark(row, col).note = true;
+    for (const [row, col, thread] of model.commentsIn(range)) {
+      if (!thread.resolved) mark(row, col).comment = true;
+    }
     for (const validation of model.validations) {
       for (const r of validation.ranges) {
         const top = Math.max(r.top, range.top);
@@ -2169,6 +2269,7 @@ export class GridView implements GridCommands {
     ];
     const hasNote = this.#model.noteAt(active.row, active.col) !== undefined;
     const notes = [
+      { label: 'Comment', action: () => this.insertComment() },
       { label: hasNote ? 'Edit note' : 'Insert note', action: () => this.editNote() },
       ...(hasNote ? [{ label: 'Delete note', action: () => this.deleteNote() }] : []),
     ];
@@ -2305,6 +2406,12 @@ export class GridView implements GridCommands {
         event.preventDefault();
         this.#pasteFormats();
       } else this.#pasteValuesOnly = true;
+      return;
+    }
+    // Insert a comment (Ctrl+Alt+M), as in Sheets.
+    if (shortcut && altKey && code === 'KeyM') {
+      event.preventDefault();
+      this.insertComment();
       return;
     }
     // Toggle the filter (Ctrl+Shift+L), and open a filter button's menu (Alt+Down).

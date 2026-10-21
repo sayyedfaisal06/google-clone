@@ -2,6 +2,7 @@ import { useId, useSyncExternalStore } from 'react';
 
 import styles from './App.module.css';
 import { ChartEditorPanel } from './components/ChartEditorPanel.tsx';
+import { CommentsPanel } from './components/CommentsPanel.tsx';
 import { ConditionalFormatPanel } from './components/ConditionalFormatPanel.tsx';
 import { DataValidationPanel } from './components/DataValidationPanel.tsx';
 import { FindReplace } from './components/FindReplace.tsx';
@@ -10,6 +11,7 @@ import { FormulaBar } from './components/FormulaBar.tsx';
 import { Grid } from './components/grid/Grid.tsx';
 import { useWorkbook } from './components/grid/workbook-context.ts';
 import { SheetTabs } from './components/SheetTabs.tsx';
+import { VersionHistoryPanel } from './components/VersionHistoryPanel.tsx';
 
 function App() {
   const panelId = useId();
@@ -35,6 +37,8 @@ function App() {
         {panel === 'data-validation' && (
           <DataValidationPanel key={activeSheet.id} sheet={activeSheet} />
         )}
+        {panel === 'comments' && <CommentsPanel />}
+        {panel === 'version-history' && <VersionHistoryPanel />}
       </div>
       <SheetTabs
         sheets={sheets}

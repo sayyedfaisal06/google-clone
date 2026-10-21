@@ -1,8 +1,12 @@
 import { createApp } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
+import { Hub } from './spreadsheets/hub.js';
+import { SpreadsheetStore } from './spreadsheets/store.js';
 
-const app = createApp(env);
+const store = new SpreadsheetStore(env.DATABASE_PATH);
+const hub = new Hub();
+const app = createApp(env, { store, hub });
 
 const server = app.listen(env.PORT, env.HOST, (err) => {
   if (err) {
@@ -35,9 +39,12 @@ function shutdown(signal: NodeJS.Signals) {
       logger.error({ err }, 'Error while closing server');
       process.exit(1);
     }
+    store.close();
     logger.info('Server closed');
     process.exit(0);
   });
+  // Event streams never go idle on their own.
+  hub.closeAll();
   server.closeIdleConnections();
 }
 

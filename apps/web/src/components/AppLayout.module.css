@@ -1,7 +1,7 @@
 .layout {
   --sidebar-width: 280px;
-  --header-height: 48px;
-  --toolbar-height: var(--header-height);
+  --header-height: 64px;
+  --toolbar-height: 48px;
 
   display: grid;
   grid-template-areas:
@@ -52,6 +52,13 @@
   padding-inline: var(--space-4);
   background: var(--color-bg);
   border-bottom: 1px solid var(--color-border);
+}
+
+.headerMain {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .toolbar {

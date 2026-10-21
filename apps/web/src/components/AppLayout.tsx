@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 
 import styles from './AppLayout.module.css';
 import { MenuBar } from './MenuBar.tsx';
+import { SpreadsheetActions, SpreadsheetTitle } from './SpreadsheetHeader.tsx';
 import { Toolbar } from './Toolbar.tsx';
 
 interface AppLayoutProps {
@@ -56,7 +57,11 @@ export function AppLayout({ children }: AppLayoutProps) {
             <SidebarIcon />
           </button>
         )}
-        <MenuBar />
+        <div className={styles.headerMain}>
+          <SpreadsheetTitle />
+          <MenuBar />
+        </div>
+        <SpreadsheetActions />
       </header>
       <Toolbar className={styles.toolbar} />
       <main className={styles.main}>{children}</main>

@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
+import { API_PORT } from './e2e/grid.ts';
+
 const PORT = 4174;
 
 export default defineConfig({
@@ -17,9 +19,26 @@ export default defineConfig({
     { name: 'desktop', use: { ...devices['Desktop Chrome'] }, testIgnore: /touch\.spec\.ts/ },
     { name: 'touch', use: { ...devices['Pixel 7'] }, testMatch: /touch\.spec\.ts/ },
   ],
-  webServer: {
-    command: `pnpm exec vite --port ${PORT} --strictPort`,
-    url: `http://localhost:${PORT}`,
-    reuseExistingServer: !process.env.CI,
-  },
+  webServer: [
+    {
+      // The API server, keeping spreadsheets in memory.
+      command: 'pnpm exec tsx src/index.ts',
+      cwd: '../server',
+      url: `http://localhost:${API_PORT}/health`,
+      env: {
+        PORT: String(API_PORT),
+        DATABASE_PATH: ':memory:',
+        CORS_ORIGINS: `http://localhost:${PORT}`,
+        API_RATE_LIMIT_MAX: '100000',
+        LOG_LEVEL: 'warn',
+      },
+      reuseExistingServer: !process.env.CI,
+    },
+    {
+      command: `pnpm exec vite --port ${PORT} --strictPort`,
+      url: `http://localhost:${PORT}`,
+      env: { VITE_API_URL: `http://localhost:${API_PORT}` },
+      reuseExistingServer: !process.env.CI,
+    },
+  ],
 });

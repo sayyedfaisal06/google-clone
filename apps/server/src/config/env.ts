@@ -22,6 +22,12 @@ const envSchema = z.object({
     .default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
   BODY_LIMIT: z.string().default('100kb'),
+  /** SQLite file for spreadsheets (`:memory:` keeps them in memory, e.g. for tests). */
+  DATABASE_PATH: z.string().default('data/spreadsheets.db'),
+  /** Spreadsheet API requests per client IP per minute (saves come every 200 ms while editing). */
+  API_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(1200),
+  /** Max size of spreadsheet API bodies (snapshots can be large). */
+  API_BODY_LIMIT: z.string().default('25mb'),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 });
 

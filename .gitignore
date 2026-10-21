@@ -10,3 +10,8 @@ blob-report
 !.env.example
 .DS_Store
 *.log
+
+# SQLite databases (apps/server DATABASE_PATH)
+*.db
+*.db-shm
+*.db-wal

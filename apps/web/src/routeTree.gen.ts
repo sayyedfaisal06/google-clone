@@ -10,33 +10,44 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as SpreadsheetsDSpreadsheetIdEditRouteImport } from './routes/spreadsheets.d.$spreadsheetId.edit'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SpreadsheetsDSpreadsheetIdEditRoute =
+  SpreadsheetsDSpreadsheetIdEditRouteImport.update({
+    id: '/spreadsheets/d/$spreadsheetId/edit',
+    path: '/spreadsheets/d/$spreadsheetId/edit',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/spreadsheets/d/$spreadsheetId/edit': typeof SpreadsheetsDSpreadsheetIdEditRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/spreadsheets/d/$spreadsheetId/edit': typeof SpreadsheetsDSpreadsheetIdEditRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/spreadsheets/d/$spreadsheetId/edit': typeof SpreadsheetsDSpreadsheetIdEditRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths: '/' | '/spreadsheets/d/$spreadsheetId/edit'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to: '/' | '/spreadsheets/d/$spreadsheetId/edit'
+  id: '__root__' | '/' | '/spreadsheets/d/$spreadsheetId/edit'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  SpreadsheetsDSpreadsheetIdEditRoute: typeof SpreadsheetsDSpreadsheetIdEditRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -48,11 +59,19 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/spreadsheets/d/$spreadsheetId/edit': {
+      id: '/spreadsheets/d/$spreadsheetId/edit'
+      path: '/spreadsheets/d/$spreadsheetId/edit'
+      fullPath: '/spreadsheets/d/$spreadsheetId/edit'
+      preLoaderRoute: typeof SpreadsheetsDSpreadsheetIdEditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  SpreadsheetsDSpreadsheetIdEditRoute: SpreadsheetsDSpreadsheetIdEditRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

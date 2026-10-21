@@ -2,9 +2,12 @@ import { MAX_HISTORY } from './constants.ts';
 import { FormulaEngine } from './formula/engine.ts';
 import { Formula } from './formula/formula.ts';
 import { renameSheetReferences } from './formula/references.ts';
+import type { CommentChange } from './comments.ts';
 import { SheetModel } from './model.ts';
 import type { CellChange, Edit } from './model.ts';
 import type { CellRange } from './selection.ts';
+import { editOps, opEdit, stepOps } from './wire.ts';
+import type { WireOp, WorkbookSnapshot } from './wire.ts';
 
 /** A name for a range (Data > Named ranges in Sheets), usable in formulas: `=SUM(Sales)`. */
 export interface NamedRange {
@@ -42,12 +45,203 @@ export class Workbook {
   readonly #listeners = new Set<() => void>();
   readonly #undo: Step[] = [];
   readonly #redo: Step[] = [];
+  /**
+   * Told about every change made here (edits, undo, redo, comments, restoring a version) as ops to
+   * send to the server, with the ops that take the change back (see SyncClient). Changes written
+   * with applyOps aren't reported.
+   */
+  onOps: ((ops: WireOp[], inverse: WireOp[]) => void) | null = null;
+  /** Sheets applyOps took away, kept so putting them back (replaying a change) keeps them. */
+  readonly #detached = new Map<number, SheetModel>();
 
   constructor() {
     this.engine = new FormulaEngine(this);
-    const first = this.#createSheet('Sheet1');
+    // The first sheet's gid is 0, as in Sheets.
+    const first = this.#createSheet('Sheet1', 0);
     this.#sheets = [first];
     this.#activeId = first.id;
+  }
+
+  /** A workbook made from a snapshot (as loaded from the server, or a version). */
+  static fromSnapshot(snapshot: WorkbookSnapshot): Workbook {
+    const workbook = new Workbook();
+    workbook.#load(snapshot);
+    return workbook;
+  }
+
+  /** Everything in the workbook, as JSON. */
+  toSnapshot(): WorkbookSnapshot {
+    return {
+      version: 1,
+      sheets: this.#sheets.map((sheet) => sheet.toSnapshot()),
+      namedRanges: this.#namedRanges.map(({ name, sheet, range }) => ({
+        name,
+        sheet: sheet.gid,
+        range,
+      })),
+    };
+  }
+
+  /** Replaces everything with a version of the workbook, for everyone (File > Version history). */
+  restore(snapshot: WorkbookSnapshot) {
+    const before = this.toSnapshot();
+    this.#load(snapshot);
+    this.onOps?.([{ t: 'restore', v: snapshot }], [{ t: 'restore', v: before }]);
+  }
+
+  /** Changes a cell's comments, for everyone; comments aren't in the undo history. */
+  changeComment(sheet: SheetModel, row: number, col: number, change: CommentChange) {
+    const before = sheet.commentAt(row, col) ?? null;
+    sheet.changeComment(row, col, change);
+    sheet.notify();
+    this.onOps?.(
+      [{ t: 'comment', s: sheet.gid, row, col, v: change }],
+      [{ t: 'threads', s: sheet.gid, v: [[row, col, before]] }],
+    );
+  }
+
+  /**
+   * Applies changes made in another session (as ops, in server order) without adding them to the
+   * undo history. When rows, columns or sheets moved, the history is dropped: its positions no
+   * longer match.
+   */
+  applyRemote(ops: WireOp[]) {
+    this.applyOps(ops, true);
+  }
+
+  /**
+   * Writes ops without adding them to the undo history, and returns the ops that take them back
+   * (to apply in order). `remote`: they're others' changes (see applyRemote); otherwise they're
+   * this session's unsaved changes being taken back or replayed (see SyncClient), which keeps the
+   * history and the sheets' models.
+   */
+  applyOps(ops: WireOp[], remote: boolean): WireOp[] {
+    const inverse: WireOp[][] = [];
+    const touched = new Set<SheetModel>();
+    let rebuild = false;
+    let tabsChanged = false;
+    // The history refers to sheets' models: it's dropped if one is replaced.
+    let replaced = false;
+    for (const op of ops) {
+      switch (op.t) {
+        case 'restore':
+          inverse.push([{ t: 'restore', v: this.toSnapshot() }]);
+          this.#load(op.v);
+          break;
+        case 'sheets': {
+          const before = this.#sheets;
+          const all = [...before];
+          for (const added of op.v.added) {
+            if (all.some((sheet) => sheet.gid === added.gid)) continue;
+            // Replaying, the sheet taken away comes back as it was (unless others changed it).
+            const detached = this.#detached.get(added.gid);
+            const same =
+              !remote &&
+              detached !== undefined &&
+              JSON.stringify(detached.toSnapshot()) === JSON.stringify(added);
+            if (detached && !same) replaced = true;
+            all.push(same ? detached : SheetModel.fromSnapshot(this, this.#nextId++, added));
+          }
+          const order = op.v.order.flatMap((gid) => all.find((sheet) => sheet.gid === gid) ?? []);
+          if (order.length === 0) break;
+          const removed = before.filter((sheet) => !order.includes(sheet));
+          for (const sheet of removed) this.#detached.set(sheet.gid, sheet);
+          inverse.push([
+            {
+              t: 'sheets',
+              v: { order: before.map((s) => s.gid), added: removed.map((s) => s.toSnapshot()) },
+            },
+          ]);
+          // The shown sheet may be gone; activeSheet then falls back to the first.
+          this.#sheets = order;
+          rebuild = tabsChanged = true;
+          break;
+        }
+        case 'rename': {
+          const sheet = this.sheetByGid(op.s);
+          if (!sheet) break;
+          inverse.push([{ t: 'rename', s: op.s, v: sheet.name }]);
+          sheet.name = op.v;
+          this.#sheets = [...this.#sheets];
+          rebuild = tabsChanged = true;
+          break;
+        }
+        case 'names':
+          inverse.push([
+            {
+              t: 'names',
+              v: this.#namedRanges.map(({ name, sheet, range }) => ({
+                name,
+                sheet: sheet.gid,
+                range,
+              })),
+            },
+          ]);
+          this.#namedRanges = op.v.flatMap(({ name, sheet: gid, range }) => {
+            const sheet = this.sheetByGid(gid);
+            return sheet ? [{ name, sheet, range }] : [];
+          });
+          rebuild = tabsChanged = true;
+          break;
+        case 'comment': {
+          const sheet = this.sheetByGid(op.s);
+          if (!sheet) break;
+          const before = sheet.commentAt(op.row, op.col) ?? null;
+          inverse.push([{ t: 'threads', s: op.s, v: [[op.row, op.col, before]] }]);
+          sheet.changeComment(op.row, op.col, op.v);
+          touched.add(sheet);
+          break;
+        }
+        default: {
+          const sheet = this.sheetByGid(op.s);
+          const edit = sheet && opEdit(sheet, op);
+          if (!sheet || !edit) break;
+          inverse.push(editOps(sheet.gid, edit, 'before'));
+          sheet.write(edit, 'after');
+          touched.add(sheet);
+          if (op.t === 'structure') rebuild = true;
+        }
+      }
+    }
+    if (rebuild) this.engine.rebuild();
+    if ((rebuild && remote) || replaced) {
+      this.#undo.length = 0;
+      this.#redo.length = 0;
+    }
+    for (const sheet of touched) sheet.notify();
+    if (tabsChanged) this.#notify();
+    return inverse.reverse().flat();
+  }
+
+  /**
+   * Replaces the sheets and names with a snapshot's, keeping the shown sheet if it's there. Sheets
+   * that are in both keep their models (loaded with the snapshot's contents), so grids showing them
+   * stay where they are.
+   */
+  #load(snapshot: WorkbookSnapshot) {
+    const shownGid = this.activeSheet.gid;
+    const sheets = snapshot.sheets.map((data) => {
+      const sheet = this.sheetByGid(data.gid);
+      if (!sheet) return SheetModel.fromSnapshot(this, this.#nextId++, data);
+      sheet.load(data);
+      return sheet;
+    });
+    this.#sheets = sheets.length > 0 ? sheets : [this.#createSheet('Sheet1', 0)];
+    this.#namedRanges = snapshot.namedRanges.flatMap(({ name, sheet: gid, range }) => {
+      const sheet = this.sheetByGid(gid);
+      return sheet ? [{ name, sheet, range }] : [];
+    });
+    this.#activeId = (this.sheetByGid(shownGid) ?? this.#sheets[0]).id;
+    this.#detached.clear();
+    this.#undo.length = 0;
+    this.#redo.length = 0;
+    this.engine.rebuild();
+    for (const sheet of this.#sheets) sheet.notify();
+    this.#notify();
+  }
+
+  sheetByGid(gid: number): SheetModel | undefined {
+    return this.#sheets.find((sheet) => sheet.gid === gid);
   }
 
   /** The sheets, in tab order. A new array whenever they change (usable as a React snapshot). */
@@ -149,7 +343,7 @@ export class Workbook {
   duplicateSheet(sheet: SheetModel): SheetModel {
     let name = `Copy of ${sheet.name}`;
     for (let n = 2; this.sheetByName(name); n++) name = `Copy of ${sheet.name} ${n}`;
-    const copy = sheet.duplicate(this.#nextId++, name);
+    const copy = sheet.duplicate(this.#nextId++, this.#newGid(), name);
     const after = [...this.#sheets];
     after.splice(after.indexOf(sheet) + 1, 0, copy);
     this.#apply({
@@ -220,6 +414,7 @@ export class Workbook {
     if (!step) return null;
     this.#write(step, 'before');
     this.#redo.push(step);
+    this.onOps?.(stepOps(step, 'before'), stepOps(step, 'after'));
     return step;
   }
 
@@ -228,6 +423,7 @@ export class Workbook {
     if (!step) return null;
     this.#write(step, 'after');
     this.#undo.push(step);
+    this.onOps?.(stepOps(step, 'after'), stepOps(step, 'before'));
     return step;
   }
 
@@ -237,8 +433,16 @@ export class Workbook {
     return () => this.#listeners.delete(listener);
   };
 
-  #createSheet(name: string): SheetModel {
-    return new SheetModel(this, this.#nextId++, name);
+  #createSheet(name: string, gid = this.#newGid()): SheetModel {
+    return new SheetModel(this, this.#nextId++, gid, name);
+  }
+
+  /** A random gid no sheet has (random, so sheets added in two sessions at once don't clash). */
+  #newGid(): number {
+    for (;;) {
+      const gid = Math.floor(Math.random() * 2_000_000_000) + 1;
+      if (!this.sheetByGid(gid)) return gid;
+    }
   }
 
   /** Every formula's references to sheet `from` changed to `to` (#REF! if null), except on `skip`. */
@@ -262,6 +466,7 @@ export class Workbook {
     this.#undo.push(step);
     if (this.#undo.length > MAX_HISTORY) this.#undo.shift();
     this.#redo.length = 0;
+    this.onOps?.(stepOps(step, 'after'), stepOps(step, 'before'));
   }
 
   /**

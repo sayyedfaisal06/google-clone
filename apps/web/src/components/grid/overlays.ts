@@ -1,9 +1,12 @@
+import type { CollaboratorSelection } from './controller.ts';
 import styles from './Grid.module.css';
 import type { GridLayout, Pane } from './layout.ts';
 import type { Axis } from './model.ts';
 import { isSingleCell } from './selection.ts';
 import type { CellRange, Selection } from './selection.ts';
 
+/** How long a collaborator's name shows on their cell after they move. */
+const NAME_MS = 3000;
 /** Boxes may extend this far past a pane's edge, so borders on clipped sides stay hidden. */
 const MARGIN = 4;
 /**
@@ -24,6 +27,8 @@ export interface OverlayState {
   moveRange: CellRange | null;
   /** Ranges referenced by the formula being edited, outlined in their colours. */
   references: readonly OverlayReference[];
+  /** Others' selections on this sheet, in their colours. */
+  collaborators: readonly CollaboratorSelection[];
 }
 
 export interface OverlayReference {
@@ -42,6 +47,8 @@ export interface OverlayReference {
 export class SelectionOverlays {
   readonly #panes: HTMLDivElement[];
   readonly #resizeLine: HTMLDivElement;
+  /** When each collaborator (by name) moved to where they are (their name shows for a moment). */
+  readonly #moved = new Map<string, { at: string; time: number }>();
 
   constructor(root: HTMLElement) {
     this.#panes = Array.from({ length: 4 }, () => {
@@ -57,7 +64,8 @@ export class SelectionOverlays {
   }
 
   update(layout: GridLayout, state: OverlayState) {
-    const { selection, activeRange, copyRange, fillRange, moveRange, references } = state;
+    const { selection, activeRange, copyRange, fillRange, moveRange, references, collaborators } =
+      state;
     layout.panes().forEach((pane, i) => {
       const element = this.#panes[i];
       element.hidden = pane.width <= 0 || pane.height <= 0;
@@ -69,7 +77,15 @@ export class SelectionOverlays {
         height: `${pane.height + BLEED}px`,
       });
 
-      const boxes: [className: string, range: CellRange, color?: number][] = [];
+      const boxes: [className: string, range: CellRange, color?: number | string, name?: string][] =
+        [];
+      // Others' selections go under this session's.
+      for (const other of collaborators) {
+        if (!isSingleCell(other.range)) {
+          boxes.push([styles.collaboratorRange, other.range, other.color]);
+        }
+        boxes.push([styles.collaborator, other.active, other.color, other.name]);
+      }
       for (const { range, color, pointing } of references) {
         boxes.push([
           pointing ? `${styles.reference} ${styles.pointing}` : styles.reference,
@@ -90,14 +106,17 @@ export class SelectionOverlays {
       boxes.push([styles.active, activeRange]);
 
       let count = 0;
-      for (const [className, range, color] of boxes) {
+      for (const [className, range, color, name] of boxes) {
         const rect = boxRect(layout, pane, range);
         if (!rect) continue;
         const box = (element.children[count] ??
           element.appendChild(document.createElement('div'))) as HTMLDivElement;
         box.className = className;
         if (color === undefined) box.style.removeProperty('--ref');
+        else if (typeof color === 'string') box.style.setProperty('--ref', color);
         else box.style.setProperty('--ref', `var(--grid-ref-${color})`);
+        box.replaceChildren();
+        if (name) this.#nameTag(box, name, range);
         Object.assign(box.style, {
           left: `${rect.x + BLEED}px`,
           top: `${rect.y + BLEED}px`,
@@ -107,6 +126,34 @@ export class SelectionOverlays {
         count++;
       }
       while (element.children.length > count) element.lastElementChild?.remove();
+    });
+    const names = new Set(collaborators.map((other) => other.name));
+    for (const name of this.#moved.keys()) if (!names.has(name)) this.#moved.delete(name);
+  }
+
+  /**
+   * A collaborator's name on their active cell, shown for a few seconds after they move there and
+   * then faded out, as in Sheets (boxes are redrawn often, so the fade carries on from its time).
+   */
+  #nameTag(box: HTMLElement, name: string, range: CellRange) {
+    const at = JSON.stringify(range);
+    let moved = this.#moved.get(name);
+    if (moved?.at !== at) {
+      moved = { at, time: performance.now() };
+      this.#moved.set(name, moved);
+    }
+    const elapsed = performance.now() - moved.time;
+    if (elapsed >= NAME_MS) return;
+    const tag = document.createElement('span');
+    tag.className = styles.collaboratorName;
+    // Below the cell on the first row, where above it would be cut off.
+    if (range.top === 0) tag.dataset.below = '';
+    tag.textContent = name;
+    box.append(tag);
+    tag.animate([{ opacity: 1 }, { opacity: 1, offset: 0.8 }, { opacity: 0 }], {
+      duration: NAME_MS,
+      delay: -elapsed,
+      fill: 'forwards',
     });
   }
 

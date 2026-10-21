@@ -31,6 +31,8 @@ const FREEZE_LINE = 2;
 export const HIDDEN_MARKER = 5;
 /** Red of the corner marking data that fails validation (as in Sheets). */
 const INVALID_MARK = '#d93025';
+/** Yellow of the corner marking open comments (as in Sheets). */
+const COMMENT_MARK = '#fbbc04';
 /** Size of a filter button, and its gap from the cell's right edge (CSS px). */
 export const FILTER_BUTTON = 16;
 export const FILTER_BUTTON_INSET = 3;
@@ -39,6 +41,8 @@ export const FILTER_BUTTON_INSET = 3;
 export interface CellMarks {
   /** Has a note: a black corner, top right. */
   note?: boolean;
+  /** Has open comments: a yellow corner, top right. */
+  comment?: boolean;
   /** Fails its data validation: a red corner, top right. */
   invalid?: boolean;
   /** Has a dropdown (data validation list): an arrow at the right. */
@@ -260,6 +264,7 @@ function paintMarks(input: PaintInput, pane: Pane) {
       ctx.fill();
     };
     if (mark.invalid) corner(INVALID_MARK, 7);
+    if (mark.comment) corner(COMMENT_MARK, 7);
     if (mark.note) corner(theme.text, 5);
     if (mark.dropdown) {
       const cx = right - 8;
