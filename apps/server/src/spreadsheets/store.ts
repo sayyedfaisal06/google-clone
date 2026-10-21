@@ -8,6 +8,8 @@ export interface SpreadsheetSummary {
   title: string;
   createdAt: number;
   updatedAt: number;
+  /** When its thumbnail (a picture for its card on the home page) was saved, if it has one. */
+  thumbnailAt: number | null;
 }
 
 export interface Spreadsheet extends SpreadsheetSummary {
@@ -69,7 +71,16 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS versions_by_spreadsheet ON versions (spreadsheet_id, created_at);
+  CREATE TABLE IF NOT EXISTS thumbnails (
+    spreadsheet_id TEXT PRIMARY KEY REFERENCES spreadsheets(id) ON DELETE CASCADE,
+    image BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `;
+
+/** The summary columns, from `spreadsheets s LEFT JOIN thumbnails t`. */
+const SUMMARY_COLUMNS = `s.id, s.title, s.created_at AS createdAt, s.updated_at AS updatedAt,
+  t.updated_at AS thumbnailAt`;
 
 /**
  * Spreadsheets, their edit history and versions, in SQLite (node:sqlite). The server doesn't read
@@ -92,7 +103,9 @@ export class SpreadsheetStore {
   list(): SpreadsheetSummary[] {
     return this.#db
       .prepare(
-        'SELECT id, title, created_at AS createdAt, updated_at AS updatedAt FROM spreadsheets ORDER BY updated_at DESC',
+        `SELECT ${SUMMARY_COLUMNS}
+         FROM spreadsheets s LEFT JOIN thumbnails t ON t.spreadsheet_id = s.id
+         ORDER BY s.updated_at DESC`,
       )
       .all() as unknown as SpreadsheetSummary[];
   }
@@ -104,15 +117,15 @@ export class SpreadsheetStore {
     this.#db
       .prepare('INSERT INTO spreadsheets (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
       .run(id, title, now, now);
-    return { id, title, createdAt: now, updatedAt: now };
+    return { id, title, createdAt: now, updatedAt: now, thumbnailAt: null };
   }
 
   get(id: string): Spreadsheet | undefined {
     return this.#db
       .prepare(
-        `SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, revision, snapshot,
-                snapshot_revision AS snapshotRevision
-         FROM spreadsheets WHERE id = ?`,
+        `SELECT ${SUMMARY_COLUMNS}, s.revision, s.snapshot, s.snapshot_revision AS snapshotRevision
+         FROM spreadsheets s LEFT JOIN thumbnails t ON t.spreadsheet_id = s.id
+         WHERE s.id = ?`,
       )
       .get(id) as unknown as Spreadsheet | undefined;
   }
@@ -123,6 +136,25 @@ export class SpreadsheetStore {
         .prepare('UPDATE spreadsheets SET title = ?, updated_at = ? WHERE id = ?')
         .run(title, Date.now(), id).changes > 0
     );
+  }
+
+  /** Keeps a spreadsheet's thumbnail (a PNG the client draws), replacing any before. */
+  saveThumbnail(id: string, image: Uint8Array): boolean {
+    if (!this.get(id)) return false;
+    this.#db
+      .prepare(
+        `INSERT INTO thumbnails (spreadsheet_id, image, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT (spreadsheet_id) DO UPDATE SET image = excluded.image, updated_at = excluded.updated_at`,
+      )
+      .run(id, image, Date.now());
+    return true;
+  }
+
+  thumbnail(id: string): Uint8Array | undefined {
+    const row = this.#db
+      .prepare('SELECT image FROM thumbnails WHERE spreadsheet_id = ?')
+      .get(id) as { image: Uint8Array } | undefined;
+    return row?.image;
   }
 
   remove(id: string): boolean {

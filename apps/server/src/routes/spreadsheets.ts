@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { z } from 'zod';
 
 import { HttpError } from '../lib/http-error.js';
@@ -165,6 +165,30 @@ export function createSpreadsheetsRouter(store: SpreadsheetStore, hub: Hub) {
       { except: body.sessionId },
     );
     res.status(204).end();
+  });
+
+  // The picture on the spreadsheet's card on the home page, drawn by a client.
+  router.put('/:id/thumbnail', express.raw({ type: 'image/png', limit: '1mb' }), (req, res) => {
+    const image: unknown = req.body;
+    if (!Buffer.isBuffer(image) || image.length === 0) {
+      throw new HttpError(400, 'Send the thumbnail as image/png', 'INVALID_BODY');
+    }
+    if (!store.saveThumbnail(req.params.id, image)) {
+      throw new HttpError(404, 'Spreadsheet not found', 'NOT_FOUND');
+    }
+    res.status(204).end();
+  });
+
+  router.get('/:id/thumbnail', (req, res) => {
+    const image = store.thumbnail(req.params.id);
+    if (!image) throw new HttpError(404, 'Thumbnail not found', 'NOT_FOUND');
+    res.set({
+      'Content-Type': 'image/png',
+      // Shown by the web app, which may be on another origin (URLs change when it does).
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    });
+    res.send(Buffer.from(image));
   });
 
   router.get('/:id/versions', (req, res) => {

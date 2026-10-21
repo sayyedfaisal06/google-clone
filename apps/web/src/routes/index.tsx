@@ -1,12 +1,10 @@
-import { createFileRoute, redirect } from '@tanstack/react-router';
+import { createFileRoute } from '@tanstack/react-router';
 
-import { createSpreadsheet, listSpreadsheets } from '../lib/spreadsheets.ts';
+import { Dashboard } from '../components/Dashboard.tsx';
+import { spreadsheetsQuery } from '../components/spreadsheets-query.ts';
 
-/** Opens the most recently edited spreadsheet, or a new one when there are none. */
+/** The home page: spreadsheets as cards, as on Sheets' home. */
 export const Route = createFileRoute('/')({
-  loader: async () => {
-    const [latest] = await listSpreadsheets();
-    const { id } = latest ?? (await createSpreadsheet());
-    throw redirect({ to: '/spreadsheets/d/$spreadsheetId/edit', params: { spreadsheetId: id } });
-  },
+  loader: ({ context }) => context.queryClient.ensureQueryData(spreadsheetsQuery),
+  component: Dashboard,
 });

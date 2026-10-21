@@ -1,6 +1,7 @@
 import { isAxiosError } from 'axios';
 
 import { rebase } from '../components/grid/rebase.ts';
+import { sheetThumbnail } from '../components/grid/thumbnail.ts';
 import type { CellRange } from '../components/grid/selection.ts';
 import type { WireOp } from '../components/grid/wire.ts';
 import { Workbook } from '../components/grid/workbook.ts';
@@ -73,6 +74,10 @@ export class SyncClient {
   #revision: number;
   #snapshotRevision: number;
   #snapshotAt = Date.now();
+  /** The spreadsheet has a picture for its card on the home page (see #saveThumbnail). */
+  #hasThumbnail: boolean;
+  /** Stopped: a snapshot (and picture) is saved once changes are, for the home page. */
+  #closing = false;
   /** Changes made here not yet saved, oldest first. */
   #pending: Bundle[] = [];
   #saving = false;
@@ -97,11 +102,13 @@ export class SyncClient {
     for (const changes of loaded.operations) this.workbook.applyRemote(changes.ops);
     this.#revision = loaded.revision;
     this.#snapshotRevision = loaded.snapshotRevision;
+    this.#hasThumbnail = loaded.thumbnailAt !== null;
     this.#state = { title: loaded.title, status: 'saved', collaborators: [] };
   }
 
   /** Starts saving changes and listening for others'. */
   start() {
+    this.#closing = false;
     this.workbook.onOps = (ops, inverse) => this.#queue(ops, inverse);
     this.#connect();
     document.addEventListener('visibilitychange', this.#onVisibilityChange);
@@ -118,9 +125,11 @@ export class SyncClient {
     this.#presenceTimer = 0;
     document.removeEventListener('visibilitychange', this.#onVisibilityChange);
     window.removeEventListener('beforeunload', this.#onBeforeUnload);
-    // Unsaved changes still go (the request outlives the page's components).
+    // Unsaved changes still go (the request outlives the page's components), then a snapshot and
+    // picture of what was left, for the home page.
     clearTimeout(this.#saveTimer);
-    void this.#save();
+    this.#closing = true;
+    void this.#save().then(() => this.#saveSnapshot(true));
   }
 
   getState = (): SyncState => this.#state;
@@ -220,7 +229,7 @@ export class SyncClient {
     } else if (this.#pending.length > 0) {
       void this.#save();
     } else {
-      void this.#saveSnapshot(false);
+      void this.#saveSnapshot(this.#closing);
     }
   }
 
@@ -233,8 +242,12 @@ export class SyncClient {
 
   /** Uploads the workbook as of the last revision, so loading it doesn't replay every change. */
   async #saveSnapshot(force: boolean) {
-    if (this.#pending.length > 0 || this.#saving || this.#revision <= this.#snapshotRevision)
+    if (this.#pending.length > 0 || this.#saving) return;
+    if (this.#revision <= this.#snapshotRevision) {
+      // Nothing new to keep, but one without a picture yet gets one.
+      if (force && !this.#hasThumbnail) await this.#saveThumbnail().catch(() => {});
       return;
+    }
     const due =
       this.#revision - this.#snapshotRevision >= SNAPSHOT_REVISIONS ||
       Date.now() - this.#snapshotAt >= SNAPSHOT_MS;
@@ -248,9 +261,18 @@ export class SyncClient {
         snapshot: this.workbook.toSnapshot(),
         userName: this.#user.name,
       });
+      await this.#saveThumbnail();
     } catch {
       // Another session or a later save will upload one.
     }
+  }
+
+  /** Uploads a picture of the first sheet, for the spreadsheet's card on the home page. */
+  async #saveThumbnail() {
+    this.#hasThumbnail = true;
+    const image = await sheetThumbnail(this.workbook.sheets[0]);
+    if (!image) return;
+    await api.put(this.#url('/thumbnail'), image, { headers: { 'Content-Type': 'image/png' } });
   }
 
   /** Resolves once everything changed here is saved. */

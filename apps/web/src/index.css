@@ -40,6 +40,8 @@
   /* Typography */
   --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Sheets' chrome (title, menus, toolbar, home page). */
+  --font-ui: 'Google Sans', Roboto, var(--font-sans);
 
   --text-xs: 0.75rem; /* 12px */
   --text-sm: 0.8125rem; /* 13px */

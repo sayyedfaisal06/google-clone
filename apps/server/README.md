@@ -58,6 +58,7 @@ Under `/api/spreadsheets`, with its own rate limit (`API_RATE_LIMIT_MAX` per min
 | `GET /:id/events`              | Server-Sent Events: saved changes (event id = revision), title, presence       |
 | `POST /:id/presence`           | Tell the others where this session has selected                                |
 | `PUT /:id/snapshot`            | Upload the spreadsheet as of a revision; adds a version every 10 minutes       |
+| `PUT`/`GET /:id/thumbnail`     | Upload (PNG) or get the picture on the spreadsheet's card on the home page     |
 | `GET`/`POST /:id/versions`     | List versions, name the current one                                            |
 | `GET /:id/versions/:versionId` | A version's snapshot                                                           |
 

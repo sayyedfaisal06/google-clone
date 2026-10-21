@@ -6,6 +6,8 @@ export interface SpreadsheetSummary {
   title: string;
   createdAt: number;
   updatedAt: number;
+  /** When its picture for the home page was saved, if it has one (see thumbnailUrl). */
+  thumbnailAt: number | null;
 }
 
 /** A bundle of changes as the server saved it: one revision. */
@@ -54,6 +56,17 @@ export async function loadSpreadsheet(id: string): Promise<LoadedSpreadsheet> {
 
 export async function renameSpreadsheet(id: string, title: string): Promise<void> {
   await api.patch(`${base}/${encodeURIComponent(id)}`, { title });
+}
+
+/** The picture of a spreadsheet for its card (the time makes a new picture a new URL). */
+export function thumbnailUrl(spreadsheet: SpreadsheetSummary): string | null {
+  if (spreadsheet.thumbnailAt === null) return null;
+  const id = encodeURIComponent(spreadsheet.id);
+  return `${import.meta.env.VITE_API_URL}${base}/${id}/thumbnail?v=${spreadsheet.thumbnailAt}`;
+}
+
+export async function deleteSpreadsheet(id: string): Promise<void> {
+  await api.delete(`${base}/${encodeURIComponent(id)}`);
 }
 
 export async function listVersions(id: string): Promise<VersionSummary[]> {

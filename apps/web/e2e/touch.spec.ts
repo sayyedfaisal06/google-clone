@@ -21,10 +21,7 @@ async function touchDrag(page: Page, from: { x: number; y: number }, to: { x: nu
 
 test.beforeEach(async ({ page }) => {
   await openNewSpreadsheet(page);
-  // Close the sidebar to make room on a phone screen.
-  await page.getByRole('button', { name: 'Close sidebar' }).tap();
-  // Wait for the sidebar's close animation, so cell positions are final.
-  await expect.poll(async () => (await page.locator('canvas').boundingBox())?.x).toBeLessThan(1);
+  await expect(page.locator('canvas')).toBeVisible();
 });
 
 test('a tap selects a cell and shows the selection handles', async ({ page }) => {

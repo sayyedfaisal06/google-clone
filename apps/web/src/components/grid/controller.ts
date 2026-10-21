@@ -506,6 +506,12 @@ export class GridController {
    * focus unless `focus` is false (finding keeps typing in the find box).
    */
   showSheet(sheet: SheetModel, range?: CellRange, focus = true) {
+    // Already showing: select there.
+    if (sheet === this.#workbook.activeSheet && this.#grid) {
+      if (range) this.#grid.select(range);
+      if (focus) this.#grid.focus();
+      return;
+    }
     if (range) {
       const corner = { row: range.top, col: range.left };
       sheet.viewState = {
