@@ -31,7 +31,26 @@ function App() {
         activeSheetId={activeSheet.id}
         panelId={panelId}
         onSelect={(id) => workbook.setActiveSheet(id)}
-        onAdd={() => workbook.setActiveSheet(workbook.addSheet().id)}
+        onAdd={() => workbook.addSheet()}
+        onRename={(id, name) => {
+          const sheet = workbook.sheetById(id);
+          if (!sheet) return null;
+          const error = workbook.nameError(sheet, name);
+          if (!error) workbook.renameSheet(sheet, name);
+          return error;
+        }}
+        onDuplicate={(id) => {
+          const sheet = workbook.sheetById(id);
+          if (sheet) workbook.duplicateSheet(sheet);
+        }}
+        onDelete={(id) => {
+          const sheet = workbook.sheetById(id);
+          if (sheet) workbook.deleteSheet(sheet);
+        }}
+        onMove={(id, index) => {
+          const sheet = workbook.sheetById(id);
+          if (sheet) workbook.moveSheet(sheet, index);
+        }}
       />
     </div>
   );

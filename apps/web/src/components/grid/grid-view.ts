@@ -111,6 +111,8 @@ const FORMAT_SHORTCUTS: Record<string, CellFormat> = {
 
 /** Most rows/columns one resize or autofit applies to (e.g. with whole columns selected). */
 const MAX_RESIZE_LINES = 10_000;
+/** Space (CSS px) frozen rows/columns must leave in the view for the rest to scroll in. */
+const FREEZE_ROOM = 40;
 /** How far (CSS px) a touch may move and still count as a tap rather than a scroll. */
 const TAP_SLOP = 10;
 
@@ -172,6 +174,8 @@ type Drag =
       index: number;
       dragged: boolean;
     }
+  /** Dragging a freeze bar: the first `count` rows/columns would be frozen. */
+  | { kind: 'freeze'; axis: Axis; count: number }
   /** Dragging the selection by its border; `grab` is the cell taken, relative to its top-left. */
   | { kind: 'move'; source: CellRange; grab: CellPosition; target: CellRange }
   /** Pointing at cells while typing a formula: their reference is `text[start, end)`. */
@@ -528,6 +532,25 @@ export class GridView implements GridCommands {
       { kind: 'move', axis, from, count, to },
       this.#lineRange(axis, to, to + count - 1),
     );
+  }
+
+  /** Freezes the first `rows` rows and `columns` columns (undoably). */
+  setFrozen(rows: number, columns: number) {
+    const model = this.#model;
+    const before: [number, number] = [model.frozenRows, model.frozenColumns];
+    if (before[0] === rows && before[1] === columns) return;
+    this.#apply({ frozen: { before, after: [rows, columns] } });
+  }
+
+  /** Freezes the first `count` rows/columns, if they fit in the view with room to scroll. */
+  #freezeTo(axis: Axis, count: number) {
+    const model = this.#model;
+    const layout = this.#layout();
+    const sizes = axis === 'rows' ? layout.rows : layout.columns;
+    const room = axis === 'rows' ? layout.height - HEADER_HEIGHT : layout.width - HEADER_WIDTH;
+    if (sizes.offset(count) > room - FREEZE_ROOM) return;
+    if (axis === 'rows') this.setFrozen(count, model.frozenColumns);
+    else this.setFrozen(model.frozenRows, count);
   }
 
   #changeStructure(change: StructureChange, select?: CellRange) {
@@ -968,7 +991,9 @@ export class GridView implements GridCommands {
 
     const plain = !event.shiftKey && !event.ctrlKey && !event.metaKey;
     const grab = plain
-      ? (this.#lineDragAt(layout, point) ?? this.#moveDragAt(layout, point))
+      ? (this.#freezeDragAt(layout, point) ??
+        this.#lineDragAt(layout, point) ??
+        this.#moveDragAt(layout, point))
       : null;
     if (grab) {
       this.#drag = grab;
@@ -1109,6 +1134,7 @@ export class GridView implements GridCommands {
         break;
       case 'lines':
       case 'move':
+      case 'freeze':
         this.#dragGrabbedTo(point);
         break;
     }
@@ -1148,6 +1174,10 @@ export class GridView implements GridCommands {
     } else if (drag.kind === 'move') {
       this.#elements.scroller.style.cursor = '';
       this.#moveCells(drag.source, drag.target);
+    } else if (drag.kind === 'freeze') {
+      this.#overlays.hideResizeLine();
+      this.#elements.scroller.style.cursor = '';
+      this.#freezeTo(drag.axis, drag.count);
     } else if (drag.kind === 'fill') {
       if (drag.target) {
         const toggle = IS_MAC ? event.altKey : event.ctrlKey;
@@ -1224,7 +1254,11 @@ export class GridView implements GridCommands {
   #updateCursor(point: Point) {
     const layout = this.#layout();
     const target = this.#inClientArea(point) ? this.#resizeTarget(layout, point) : null;
-    const grab = !target && (this.#lineDragAt(layout, point) ?? this.#moveDragAt(layout, point));
+    const grab =
+      !target &&
+      (this.#freezeDragAt(layout, point) ??
+        this.#lineDragAt(layout, point) ??
+        this.#moveDragAt(layout, point));
     this.#elements.scroller.style.cursor = this.#unhideBand(layout, point)
       ? 'pointer'
       : target
@@ -1234,6 +1268,22 @@ export class GridView implements GridCommands {
         : grab
           ? 'grab'
           : '';
+  }
+
+  /**
+   * Pressing on a freeze bar (the line after frozen rows/columns, in the headers; with none frozen,
+   * the edge of the corner box) starts dragging it.
+   */
+  #freezeDragAt(layout: GridLayout, { x, y }: Point): Drag | null {
+    const rowBar = layout.frozenRows > 0 ? layout.bodyTop : HEADER_HEIGHT;
+    const columnBar = layout.frozenColumns > 0 ? layout.bodyLeft : HEADER_WIDTH;
+    if (x < HEADER_WIDTH && Math.abs(y - rowBar) <= 3) {
+      return { kind: 'freeze', axis: 'rows', count: layout.frozenRows };
+    }
+    if (y < HEADER_HEIGHT && Math.abs(x - columnBar) <= 3) {
+      return { kind: 'freeze', axis: 'columns', count: layout.frozenColumns };
+    }
+    return null;
   }
 
   /** Pressing on a header of the selected rows/columns picks them up to move (as in Sheets). */
@@ -1298,6 +1348,19 @@ export class GridView implements GridCommands {
       if (boundary > drag.from && boundary < drag.from + drag.count) boundary = drag.from;
       drag.to = boundary <= drag.from ? boundary : boundary - drag.count;
       this.#overlays.showResizeLine(drag.axis, edge(boundary), layout);
+    } else if (drag?.kind === 'freeze') {
+      // Measured from the top/left of the sheet: frozen lines are always the first ones.
+      const rows = drag.axis === 'rows';
+      const sizes = rows ? layout.rows : layout.columns;
+      const along = Math.max(0, rows ? point.y - HEADER_HEIGHT : point.x - HEADER_WIDTH);
+      const room =
+        (rows ? layout.height - HEADER_HEIGHT : layout.width - HEADER_WIDTH) - FREEZE_ROOM;
+      const index = sizes.indexAt(along);
+      let count = along - sizes.offset(index) > sizes.size(index) / 2 ? index + 1 : index;
+      while (count > 0 && sizes.offset(count) > room) count--;
+      drag.count = count;
+      const at = sizes.offset(count) + (rows ? HEADER_HEIGHT : HEADER_WIDTH);
+      this.#overlays.showResizeLine(drag.axis, at, layout);
     } else if (drag?.kind === 'move') {
       const model = this.#model;
       const cell = this.#cellAtClamped(point);
@@ -1412,7 +1475,7 @@ export class GridView implements GridCommands {
   /** How far the pointer is past the scrolling area while dragging, or `null` if inside. */
   #autoScrollDelta(point: Point): Point | null {
     const drag = this.#drag;
-    if (!drag || drag.kind === 'resize') return null;
+    if (!drag || drag.kind === 'resize' || drag.kind === 'freeze') return null;
     const mode = drag.kind === 'select' ? drag.mode : drag.kind === 'lines' ? drag.axis : 'cells';
     const layout = this.#layout();
     let x = 0;
@@ -1445,7 +1508,7 @@ export class GridView implements GridCommands {
       this.#scheduleRender();
     } else if (drag?.kind === 'reference') {
       this.#pointAt(this.#cellAtClamped(this.#pointer));
-    } else if (drag?.kind === 'lines' || drag?.kind === 'move') {
+    } else if (drag?.kind === 'lines' || drag?.kind === 'move' || drag?.kind === 'freeze') {
       this.#dragGrabbedTo(this.#pointer);
     } else {
       this.#dragSelectTo(this.#pointer);
@@ -1506,7 +1569,17 @@ export class GridView implements GridCommands {
       },
       { label: `Delete ${noun} ${span}`, action: () => this.deleteLines(axis) },
       { label: `Hide ${noun} ${span}`, action: () => this.hideLines(axis) },
+      {
+        label: `Freeze up to ${rows ? 'row' : 'column'} ${label(end)}`,
+        action: () => this.#freezeTo(axis, end + 1),
+      },
     ];
+    if ((rows ? model.frozenRows : model.frozenColumns) > 0) {
+      items.push({
+        label: `Unfreeze ${rows ? 'rows' : 'columns'}`,
+        action: () => this.#freezeTo(axis, 0),
+      });
+    }
     const lines = this.#selectedLines(axis);
     const nearHidden =
       lines.some((i) => model.isHidden(axis, i)) ||
@@ -2144,7 +2217,9 @@ export class GridView implements GridCommands {
 
   /** Shows what an undo/redo changed: its range, on its sheet (switching sheets, as Sheets does). */
   #showStep(step: Step | null) {
-    if (!step) return;
+    // Steps that change the sheets themselves (adding, removing, renaming, reordering) leave the
+    // workbook to decide which sheet shows.
+    if (!step || step.sheets || step.names || step.edits.length === 0) return;
     const { sheet, edit } = step.edits[0];
     if (sheet !== this.#model) {
       this.#controller?.showSheet(sheet, edit.range);

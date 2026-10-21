@@ -186,3 +186,41 @@ export function moveReferences(
   }
   return copied === 0 ? text : `=${result}${body.slice(copied)}`;
 }
+
+/** A sheet name as written in a reference: bare if it can be, else quoted (`'My sheet'`). */
+export function quoteSheetName(name: string): string {
+  const bare = /^[A-Za-z_][\w.]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name);
+  return bare ? name : `'${name.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Formula text with its references to sheet `from` (by name, ignoring case) rewritten: to sheet
+ * `to` when it's renamed, or to #REF! when it's deleted (`to` is null).
+ */
+export function renameSheetReferences(text: string, from: string, to: string | null): string {
+  if (!text.startsWith('=')) return text;
+  const body = text.slice(1);
+  let tokens;
+  try {
+    tokens = tokenize(body);
+  } catch {
+    return text;
+  }
+  let result = '';
+  let copied = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if ((token.type !== 'cell' && token.type !== 'columns') || !token.sheet) continue;
+    if (token.sheet.toLowerCase() !== from.toLowerCase()) continue;
+    const next = tokens[i + 2];
+    const isRange =
+      token.type === 'cell' && tokens[i + 1]?.type === ':' && next?.type === 'cell' && !next.sheet;
+    const end = isRange ? next.end : token.end;
+    if (isRange) i += 2;
+    result +=
+      body.slice(copied, token.start) +
+      (to === null ? '#REF!' : `${quoteSheetName(to)}!${body.slice(token.refStart, end)}`);
+    copied = end;
+  }
+  return copied === 0 ? text : `=${result}${body.slice(copied)}`;
+}

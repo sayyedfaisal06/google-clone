@@ -130,19 +130,6 @@ export class FormulaEngine {
     }
   }
 
-  /** Formulas that referred to the new sheet's name before it existed now resolve. */
-  sheetAdded() {
-    const pending = [...this.#missingSheet];
-    for (const key of pending) {
-      const [sheetId, row, col] = decode(key);
-      const sheet = this.#workbook.sheetById(sheetId);
-      const input = sheet?.getInput(row, col);
-      this.#unregister(key);
-      if (sheet && input instanceof Formula) this.#register(sheet, key, input);
-    }
-    this.#invalidate(pending);
-  }
-
   #register(sheet: SheetModel, key: Key, formula: Formula) {
     const registration: Registration = { cells: [], ranges: [] };
     for (const reference of formula.references) {

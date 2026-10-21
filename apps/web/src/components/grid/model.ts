@@ -92,7 +92,8 @@ export interface ViewState {
 export class SheetModel {
   readonly workbook: Workbook;
   readonly id: number;
-  readonly name: string;
+  /** Changed through the workbook (Workbook.renameSheet), which keeps formulas pointing at it. */
+  name: string;
   rowCount = 1000;
   columnCount = 26;
   frozenRows = 0;
@@ -117,6 +118,26 @@ export class SheetModel {
     this.workbook = workbook;
     this.id = id;
     this.name = name;
+  }
+
+  /** A new sheet with a copy of this one's contents, formats, sizes, merges, rules and frozen lines. */
+  duplicate(id: number, name: string): SheetModel {
+    const copy = new SheetModel(this.workbook, id, name);
+    copy.rowCount = this.rowCount;
+    copy.columnCount = this.columnCount;
+    copy.frozenRows = this.frozenRows;
+    copy.frozenColumns = this.frozenColumns;
+    // Inputs and formats are never changed in place, so they can be shared.
+    for (const [row, cols] of this.#cells) copy.#cells.set(row, new Map(cols));
+    for (const [row, cols] of this.#formats) copy.#formats.set(row, new Map(cols));
+    for (const axis of ['rows', 'columns'] as const) {
+      for (const [index, size] of this.#sizes[axis]) copy.#sizes[axis].set(index, size);
+      for (const index of this.#hidden[axis]) copy.#hidden[axis].add(index);
+    }
+    for (const [row, height] of this.#autoHeights) copy.#autoHeights.set(row, height);
+    copy.#merges = [...this.#merges];
+    copy.#conditionalFormats = [...this.#conditionalFormats];
+    return copy;
   }
 
   /** Row heights: set by hand, else fitted to the text; hidden rows have height 0. */
