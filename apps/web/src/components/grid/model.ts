@@ -119,9 +119,19 @@ export function inputFromJson(json: InputJson): CellInput | null {
 }
 
 /** A sheet as JSON: everything in it, as saved on the server and in versions. */
+/** How a sheet's tab looks: its colour (Change colour) and whether it's hidden (Hide sheet). */
+export interface TabLook {
+  color: string | null;
+  hidden: boolean;
+}
+
 export interface SheetSnapshot {
   gid: number;
   name: string;
+  /** Absent in snapshots saved before tabs had colours, or with no colour. */
+  tabColor?: string | null;
+  /** The sheet is hidden (Hide sheet); absent: shown. */
+  tabHidden?: boolean;
   rowCount: number;
   columnCount: number;
   frozen: [number, number];
@@ -163,6 +173,8 @@ export class SheetModel {
   readonly gid: number;
   /** Changed through the workbook (Workbook.renameSheet), which keeps formulas pointing at it. */
   name: string;
+  /** Changed through the workbook (Workbook.setTab), undoably. */
+  tab: TabLook = { color: null, hidden: false };
   rowCount = 1000;
   columnCount = 26;
   frozenRows = 0;
@@ -208,6 +220,8 @@ export class SheetModel {
     return {
       gid: this.gid,
       name: this.name,
+      ...(this.tab.color ? { tabColor: this.tab.color } : {}),
+      ...(this.tab.hidden ? { tabHidden: true } : {}),
       rowCount: this.rowCount,
       columnCount: this.columnCount,
       frozen: [this.frozenRows, this.frozenColumns],
@@ -238,6 +252,7 @@ export class SheetModel {
    */
   load(snapshot: SheetSnapshot) {
     this.name = snapshot.name;
+    this.tab = { color: snapshot.tabColor ?? null, hidden: snapshot.tabHidden ?? false };
     this.rowCount = snapshot.rowCount;
     this.columnCount = snapshot.columnCount;
     [this.frozenRows, this.frozenColumns] = snapshot.frozen;
@@ -288,6 +303,7 @@ export class SheetModel {
   /** A new sheet with a copy of this one's contents, formats, sizes, merges, rules and frozen lines. */
   duplicate(id: number, gid: number, name: string): SheetModel {
     const copy = new SheetModel(this.workbook, id, gid, name);
+    copy.tab = { color: this.tab.color, hidden: false };
     copy.rowCount = this.rowCount;
     copy.columnCount = this.columnCount;
     copy.frozenRows = this.frozenRows;

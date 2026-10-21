@@ -4,7 +4,15 @@ import type { CommentChange, CommentThread } from './comments.ts';
 import type { ConditionalFormat } from './conditional.ts';
 import type { CellFormat } from './format.ts';
 import { inputFromJson, inputToJson } from './model.ts';
-import type { Axis, Edit, InputJson, SheetFilter, SheetModel, SheetSnapshot } from './model.ts';
+import type {
+  Axis,
+  Edit,
+  InputJson,
+  SheetFilter,
+  SheetModel,
+  SheetSnapshot,
+  TabLook,
+} from './model.ts';
 import type { CellRange } from './selection.ts';
 import { inverseChange } from './structure.ts';
 import type { StructureChange } from './structure.ts';
@@ -39,6 +47,8 @@ export type WireOp =
   /** The tabs in order (gids), with any sheet new to them in full. */
   | { t: 'sheets'; v: { order: number[]; added: SheetSnapshot[] } }
   | { t: 'rename'; s: number; v: string }
+  /** A tab's colour and whether the sheet is hidden. */
+  | { t: 'tab'; s: number; v: TabLook }
   | { t: 'names'; v: WorkbookSnapshot['namedRanges'] }
   | { t: 'comment'; s: number; row: number; col: number; v: CommentChange }
   /**
@@ -118,6 +128,9 @@ export function stepOps(step: Step, side: 'before' | 'after'): WireOp[] {
   }
   for (const change of step.names ?? []) {
     sheetOps.push({ t: 'rename', s: change.sheet.gid, v: change[side] });
+  }
+  for (const change of step.tabs ?? []) {
+    sheetOps.push({ t: 'tab', s: change.sheet.gid, v: change[side] });
   }
   if (step.namedRanges) {
     sheetOps.push({

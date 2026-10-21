@@ -13,7 +13,9 @@ const router = createRouter({
   defaultPreload: 'intent',
   // Let TanStack Query decide when preloaded data is stale instead of the router's own cache.
   defaultPreloadStaleTime: 0,
-  scrollRestoration: true,
+  // Not in a spreadsheet: the page doesn't scroll there, and restoring would put back the sheet
+  // tabs' old scroll position each time the shown sheet (`gid`) changes in the URL.
+  scrollRestoration: ({ location }) => !location.pathname.startsWith('/spreadsheets/'),
 });
 
 declare module '@tanstack/react-router' {

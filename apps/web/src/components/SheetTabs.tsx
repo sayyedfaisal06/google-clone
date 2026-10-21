@@ -1,14 +1,19 @@
-import type { KeyboardEvent, PointerEvent } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent, ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
+import { Icon } from './Icon.tsx';
 import styles from './SheetTabs.module.css';
+import { ColorPalette } from './toolbar/ColorPalette.tsx';
 
 export interface Sheet {
   id: number;
   name: string;
+  /** The tab's colour (Change colour), if any; hidden sheets have no tab. */
+  tab: { color: string | null; hidden: boolean };
 }
 
 interface SheetTabsProps {
+  /** Every sheet, hidden ones too. */
   sheets: readonly Sheet[];
   activeSheetId: number;
   /** Id of the element that shows the active sheet. */
@@ -19,8 +24,16 @@ interface SheetTabsProps {
   onRename: (id: number, name: string) => string | null;
   onDuplicate: (id: number) => void;
   onDelete: (id: number) => void;
-  /** Moves a sheet's tab to `index`. */
+  /** Moves a sheet's tab to `index` among the tabs shown. */
   onMove: (id: number, index: number) => void;
+  onColor: (id: number, color: string | null) => void;
+  onHide: (id: number) => void;
+  onUnhide: (id: number) => void;
+  /** Copy to › New spreadsheet, or Existing spreadsheet (which asks which). */
+  onCopy: (id: number, to: 'new' | 'existing') => void;
+  onViewComments: () => void;
+  /** At the bar's right end (the selection's quick sum). */
+  children?: ReactNode;
 }
 
 /** A tab being dragged to a new place; `index` is where it would go. */
@@ -34,6 +47,15 @@ interface TabDrag {
   marker: number;
 }
 
+type Submenu = 'copy' | 'color';
+
+/**
+ * The bar under the grid, laid out as Sheets' (GM3): Add sheet and All sheets buttons, the tabs
+ * (the shown one tinted, with its name in bold blue; each with its colour as a strip, and a menu
+ * button), arrows to scroll them when they don't fit, and the quick sum at the right. A tab's
+ * menu has Sheets' items: delete, duplicate, copy to, rename, change colour, hide, view comments
+ * and move. Double-click renames; dragging a tab moves it; ←/→ go between tabs.
+ */
 export function SheetTabs({
   sheets,
   activeSheetId,
@@ -44,11 +66,21 @@ export function SheetTabs({
   onDuplicate,
   onDelete,
   onMove,
+  onColor,
+  onHide,
+  onUnhide,
+  onCopy,
+  onViewComments,
+  children,
 }: SheetTabsProps) {
   const tabListRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const allRef = useRef<HTMLDivElement>(null);
+  const allButtonRef = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState<{ id: number; error: string | null } | null>(null);
   const [menuFor, setMenuFor] = useState<number | null>(null);
+  const [submenu, setSubmenu] = useState<{ kind: Submenu; left: number; top: number } | null>(null);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
   // The drag is tracked in a ref (pointer events can outrun renders); state only draws it.
   const dragRef = useRef<TabDrag | null>(null);
   const [drag, setDragState] = useState<TabDrag | null>(null);
@@ -58,14 +90,36 @@ export function SheetTabs({
   };
   /** Enter or Escape already ended renaming; the input's blur shouldn't commit again. */
   const renameEnded = useRef(false);
-  const index = sheets.findIndex((sheet) => sheet.id === activeSheetId);
+  const tabs = sheets.filter((sheet) => !sheet.tab.hidden);
+  const index = tabs.findIndex((sheet) => sheet.id === activeSheetId);
 
-  // Keep the active tab in view, e.g. after adding a sheet when the strip overflows.
+  // Keep the active tab in view, e.g. after adding a sheet when the strip overflows (and again
+  // once the scroll arrows show, as they take some of its width).
+  const scrolls = overflow.left || overflow.right;
   useEffect(() => {
     tabListRef.current
-      ?.querySelector('[aria-selected="true"]')
+      ?.querySelector('[data-selected]')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [activeSheetId]);
+  }, [activeSheetId, scrolls]);
+
+  // The scroll arrows show when the tabs don't all fit.
+  useLayoutEffect(() => {
+    const list = tabListRef.current;
+    if (!list) return;
+    const update = () =>
+      setOverflow({
+        left: list.scrollLeft > 0,
+        right: list.scrollLeft + list.clientWidth < list.scrollWidth - 1,
+      });
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(list);
+    list.addEventListener('scroll', update);
+    return () => {
+      observer.disconnect();
+      list.removeEventListener('scroll', update);
+    };
+  }, [tabs.length]);
 
   const focusTab = (id: number) =>
     tabListRef.current?.querySelector<HTMLElement>(`[data-sheet-id="${id}"]`)?.focus();
@@ -77,25 +131,30 @@ export function SheetTabs({
       ArrowLeft: index - 1,
       ArrowRight: index + 1,
       Home: 0,
-      End: sheets.length - 1,
+      End: tabs.length - 1,
     };
     const target = targets[event.key];
     if (target === undefined) return;
 
     event.preventDefault();
-    const sheet = sheets[(target + sheets.length) % sheets.length];
+    const sheet = tabs[(target + tabs.length) % tabs.length];
     onSelect(sheet.id);
     focusTab(sheet.id);
   }
 
-  /** Opens the sheet menu above `anchor` (the tab strip is at the bottom of the page). */
+  /** Opens a popover above `anchor` (the bar is at the bottom of the page). */
+  function place(popover: HTMLElement, anchor: { left: number; top: number }) {
+    popover.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - popover.offsetWidth - 8))}px`;
+    popover.style.top = `${Math.max(8, anchor.top - popover.offsetHeight - 4)}px`;
+  }
+
   function openMenu(id: number, anchor: { left: number; top: number }) {
     const menu = menuRef.current;
     if (!menu) return;
     setMenuFor(id);
+    setSubmenu(null);
     menu.showPopover();
-    menu.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - menu.offsetWidth - 8))}px`;
-    menu.style.top = `${Math.max(8, anchor.top - menu.offsetHeight - 4)}px`;
+    place(menu, anchor);
     menu.querySelector<HTMLElement>('[role=menuitem]:not(:disabled)')?.focus();
   }
 
@@ -104,17 +163,39 @@ export function SheetTabs({
     action();
   }
 
-  function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+  function openSubmenu(kind: Submenu, item: HTMLElement) {
+    const rect = item.getBoundingClientRect();
+    setSubmenu({ kind, left: rect.right, top: rect.top - 6 });
+  }
+
+  function handleMenuKeyDown(event: KeyboardEvent<HTMLElement>) {
+    const panel = (event.target as HTMLElement).closest<HTMLElement>('[data-panel]');
+    if (!panel) return;
     const items = [
-      ...event.currentTarget.querySelectorAll<HTMLElement>('[role=menuitem]:not(:disabled)'),
+      ...panel.querySelectorAll<HTMLElement>(':scope > [role^=menuitem]:not(:disabled)'),
     ];
     const current = items.indexOf(document.activeElement as HTMLElement);
-    const move = { ArrowDown: current + 1, ArrowUp: current - 1, Home: 0, End: items.length - 1 }[
-      event.key
-    ];
-    if (move === undefined) return;
-    event.preventDefault();
-    items[(move + items.length) % items.length]?.focus();
+    const moves: Record<string, number> = {
+      ArrowDown: current + 1,
+      ArrowUp: current - 1,
+      Home: 0,
+      End: items.length - 1,
+    };
+    if (event.key in moves) {
+      event.preventDefault();
+      items[(moves[event.key] + items.length) % items.length]?.focus();
+    } else if (event.key === 'ArrowRight' && document.activeElement?.hasAttribute('data-submenu')) {
+      event.preventDefault();
+      const item = document.activeElement as HTMLElement;
+      openSubmenu(item.dataset.submenu as Submenu, item);
+      requestAnimationFrame(() =>
+        menuRef.current?.querySelector<HTMLElement>('[data-panel=sub] button')?.focus(),
+      );
+    } else if (event.key === 'ArrowLeft' && panel.dataset.panel === 'sub') {
+      event.preventDefault();
+      menuRef.current?.querySelector<HTMLElement>('[aria-expanded=true]')?.focus();
+      setSubmenu(null);
+    }
   }
 
   function finishRename(id: number, name: string, commit: boolean) {
@@ -132,7 +213,7 @@ export function SheetTabs({
   }
 
   function handleTabPointerDown(event: PointerEvent<HTMLButtonElement>, id: number) {
-    if (event.button !== 0 || sheets.length < 2) return;
+    if (event.button !== 0 || tabs.length < 2) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     setDrag({
       id,
@@ -150,8 +231,8 @@ export function SheetTabs({
     const drag = dragRef.current;
     if (!drag || event.pointerId !== drag.pointerId || !list) return;
     if (!drag.dragging && Math.abs(event.clientX - drag.startX) < 5) return;
-    const others = [...list.querySelectorAll<HTMLElement>('[role=tab]')].filter(
-      (tab) => tab.dataset.sheetId !== String(drag.id),
+    const others = [...list.querySelectorAll<HTMLElement>('[data-tab-id]')].filter(
+      (tab) => tab.dataset.tabId !== String(drag.id),
     );
     const rects = others.map((tab) => tab.getBoundingClientRect());
     const target = rects.filter((rect) => rect.left + rect.width / 2 < event.clientX).length;
@@ -169,12 +250,37 @@ export function SheetTabs({
 
   // The menu always has its items, so it has its full size when it's placed.
   const menuId = menuFor ?? activeSheetId;
-  const menuSheet = sheets.findIndex((sheet) => sheet.id === menuId);
+  const menuTab = tabs.findIndex((sheet) => sheet.id === menuId);
+  const menuSheet = sheets.find((sheet) => sheet.id === menuId);
 
   return (
     <div className={styles.bar}>
-      <button type="button" className={styles.addButton} aria-label="Add sheet" onClick={onAdd}>
-        <PlusIcon />
+      <button
+        type="button"
+        className={styles.roundButton}
+        aria-label="Add Sheet"
+        title="Add Sheet"
+        onClick={onAdd}
+      >
+        <Icon name="add" />
+      </button>
+      <button
+        ref={allButtonRef}
+        type="button"
+        className={styles.roundButton}
+        aria-label="All Sheets"
+        title="All Sheets"
+        aria-haspopup="menu"
+        onClick={() => {
+          const list = allRef.current;
+          const anchor = allButtonRef.current?.getBoundingClientRect();
+          if (!list || !anchor) return;
+          list.showPopover();
+          place(list, { left: anchor.left, top: anchor.top });
+          list.querySelector<HTMLElement>('[aria-checked=true], [role^=menuitem]')?.focus();
+        }}
+      >
+        <Icon name="menu" />
       </button>
       <div
         ref={tabListRef}
@@ -183,7 +289,7 @@ export function SheetTabs({
         aria-label="Sheets"
         onKeyDown={handleKeyDown}
       >
-        {sheets.map((sheet) => {
+        {tabs.map((sheet) => {
           const selected = sheet.id === activeSheetId;
           if (renaming?.id === sheet.id) {
             return (
@@ -215,7 +321,14 @@ export function SheetTabs({
             );
           }
           return (
-            <div key={sheet.id} className={styles.tabWrap} role="presentation">
+            <div
+              key={sheet.id}
+              className={styles.tabWrap}
+              role="presentation"
+              data-tab-id={sheet.id}
+              data-selected={selected ? '' : undefined}
+              data-dragging={drag?.dragging && drag.id === sheet.id ? '' : undefined}
+            >
               <button
                 type="button"
                 role="tab"
@@ -225,7 +338,6 @@ export function SheetTabs({
                 aria-haspopup="menu"
                 tabIndex={selected ? 0 : -1}
                 data-sheet-id={sheet.id}
-                data-dragging={drag?.dragging && drag.id === sheet.id ? '' : undefined}
                 onClick={() => onSelect(sheet.id)}
                 onDoubleClick={() => setRenaming({ id: sheet.id, error: null })}
                 onContextMenu={(event) => {
@@ -247,20 +359,27 @@ export function SheetTabs({
               >
                 {sheet.name}
               </button>
-              {selected && (
-                <button
-                  type="button"
-                  className={styles.options}
-                  aria-label={`Options for ${sheet.name}`}
-                  aria-haspopup="menu"
-                  tabIndex={-1}
-                  onClick={(event) => {
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    openMenu(sheet.id, { left: rect.left, top: rect.top });
-                  }}
-                >
-                  <ChevronIcon />
-                </button>
+              <button
+                type="button"
+                className={styles.options}
+                aria-label={`Options for ${sheet.name}`}
+                title="Sheet options"
+                aria-haspopup="menu"
+                tabIndex={-1}
+                onClick={(event) => {
+                  onSelect(sheet.id);
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  openMenu(sheet.id, { left: rect.left - 80, top: rect.top });
+                }}
+              >
+                <Icon name="arrow_drop_down" />
+              </button>
+              {sheet.tab.color && (
+                <span
+                  className={styles.colorStrip}
+                  style={{ background: sheet.tab.color }}
+                  aria-hidden="true"
+                />
               )}
             </div>
           );
@@ -269,50 +388,245 @@ export function SheetTabs({
           <div className={styles.dropMarker} style={{ left: drag.marker }} aria-hidden="true" />
         )}
       </div>
+      {scrolls && (
+        <div className={styles.scrollButtons}>
+          <button
+            type="button"
+            className={styles.scrollButton}
+            aria-label="Scroll sheets left"
+            title="Scroll left"
+            disabled={!overflow.left}
+            onClick={() => tabListRef.current?.scrollBy({ left: -200, behavior: 'smooth' })}
+          >
+            <Icon name="chevron_left" size={18} />
+          </button>
+          <button
+            type="button"
+            className={styles.scrollButton}
+            aria-label="Scroll sheets right"
+            title="Scroll right"
+            disabled={!overflow.right}
+            onClick={() => tabListRef.current?.scrollBy({ left: 200, behavior: 'smooth' })}
+          >
+            <Icon name="chevron_right" size={18} />
+          </button>
+        </div>
+      )}
+      <div className={styles.status}>{children}</div>
+
+      <div
+        ref={allRef}
+        popover="auto"
+        role="menu"
+        aria-label="All Sheets"
+        className={styles.menu}
+        data-panel="all"
+        onKeyDown={handleMenuKeyDown}
+      >
+        {sheets.map((sheet) => (
+          <button
+            key={sheet.id}
+            type="button"
+            role="menuitemradio"
+            aria-checked={sheet.id === activeSheetId}
+            className={styles.menuItem}
+            data-hidden={sheet.tab.hidden ? '' : undefined}
+            onClick={() => {
+              allRef.current?.hidePopover();
+              if (sheet.tab.hidden) onUnhide(sheet.id);
+              else onSelect(sheet.id);
+            }}
+          >
+            <span className={styles.menuIcon}>
+              {sheet.id === activeSheetId && <Icon name="check" />}
+            </span>
+            <span className={styles.menuLabel}>{sheet.name}</span>
+            {sheet.tab.hidden && <span className={styles.menuDetail}>Hidden</span>}
+          </button>
+        ))}
+      </div>
+
       <div
         ref={menuRef}
         popover="auto"
         role="menu"
         aria-label="Sheet"
         className={styles.menu}
+        data-panel="main"
         onKeyDown={handleMenuKeyDown}
         onToggle={(event) => {
-          if (event.newState === 'closed') setMenuFor(null);
+          if (event.newState === 'closed') {
+            setMenuFor(null);
+            setSubmenu(null);
+          }
         }}
       >
+        <MenuItem
+          label="Delete"
+          disabled={tabs.length < 2}
+          onClick={() => menuAction(() => onDelete(menuId))}
+        />
+        <MenuItem label="Duplicate" onClick={() => menuAction(() => onDuplicate(menuId))} />
+        <MenuItem
+          label="Copy to"
+          submenu="copy"
+          expanded={submenu?.kind === 'copy'}
+          onOpenSubmenu={openSubmenu}
+        />
         <MenuItem
           label="Rename"
           onClick={() => menuAction(() => setRenaming({ id: menuId, error: null }))}
         />
-        <MenuItem label="Duplicate" onClick={() => menuAction(() => onDuplicate(menuId))} />
         <MenuItem
-          label="Delete"
-          disabled={sheets.length < 2}
-          onClick={() => menuAction(() => onDelete(menuId))}
+          label="Change colour"
+          submenu="color"
+          expanded={submenu?.kind === 'color'}
+          onOpenSubmenu={openSubmenu}
         />
         <MenuItem
+          label="Hide sheet"
+          disabled={tabs.length < 2}
+          onClick={() => menuAction(() => onHide(menuId))}
+        />
+        <MenuItem label="View comments" onClick={() => menuAction(onViewComments)} />
+        <div className={styles.separator} role="separator" />
+        <MenuItem
           label="Move right"
-          disabled={menuSheet === sheets.length - 1}
-          onClick={() => menuAction(() => onMove(menuId, menuSheet + 1))}
+          disabled={menuTab === -1 || menuTab === tabs.length - 1}
+          onClick={() => menuAction(() => onMove(menuId, menuTab + 1))}
         />
         <MenuItem
           label="Move left"
-          disabled={menuSheet === 0}
-          onClick={() => menuAction(() => onMove(menuId, menuSheet - 1))}
+          disabled={menuTab <= 0}
+          onClick={() => menuAction(() => onMove(menuId, menuTab - 1))}
         />
+        {submenu && (
+          <div
+            className={styles.submenu}
+            role="menu"
+            aria-label={submenu.kind === 'copy' ? 'Copy to' : 'Change colour'}
+            data-panel="sub"
+            style={{
+              left: Math.min(submenu.left, window.innerWidth - 260),
+              top: Math.min(submenu.top, window.innerHeight - 260),
+            }}
+          >
+            {submenu.kind === 'copy' ? (
+              <>
+                <MenuItem
+                  label="New spreadsheet"
+                  onClick={() => menuAction(() => onCopy(menuId, 'new'))}
+                />
+                <MenuItem
+                  label="Existing spreadsheet"
+                  onClick={() => menuAction(() => onCopy(menuId, 'existing'))}
+                />
+              </>
+            ) : (
+              <ColorPalette
+                label="Tab colour"
+                value={menuSheet?.tab.color ?? undefined}
+                resetLabel="Reset"
+                onPick={(color) => menuAction(() => onColor(menuId, color ?? null))}
+              />
+            )}
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+/** The statistic the quick sum shows, kept for next time as Sheets does. */
+const QUICK_SUM_KEY = 'quickSum';
+
+function savedStat(): string | null {
+  try {
+    return localStorage.getItem(QUICK_SUM_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sheets' quick sum, for the selection: one statistic (Sum when there are numbers, else Count,
+ * until another is picked), and a menu of all of them to pick from.
+ */
+export function QuickSum({ stats }: { stats: readonly { label: string; value: string }[] }) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [chosen, setChosen] = useState(savedStat);
+  if (stats.length === 0) return null;
+  const shown = stats.find((stat) => stat.label === chosen) ?? stats[0];
+
+  function pick(label: string) {
+    menuRef.current?.hidePopover();
+    setChosen(label);
+    try {
+      localStorage.setItem(QUICK_SUM_KEY, label);
+    } catch {
+      // Not kept; it's still shown now.
+    }
+  }
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className={styles.quickSum}
+        aria-haspopup="menu"
+        title="Explore"
+        onClick={() => {
+          const menu = menuRef.current;
+          const anchor = buttonRef.current?.getBoundingClientRect();
+          if (!menu || !anchor) return;
+          menu.showPopover();
+          menu.style.left = `${Math.max(8, anchor.right - menu.offsetWidth)}px`;
+          menu.style.top = `${Math.max(8, anchor.top - menu.offsetHeight - 4)}px`;
+          menu.querySelector<HTMLElement>('[aria-checked=true]')?.focus();
+        }}
+      >
+        {shown.label}: {shown.value}
+        <Icon name="arrow_drop_down" />
+      </button>
+      <div ref={menuRef} popover="auto" role="menu" aria-label="Quick sum" className={styles.menu}>
+        {stats.map((stat) => (
+          <button
+            key={stat.label}
+            type="button"
+            role="menuitemradio"
+            aria-checked={stat.label === shown.label}
+            className={styles.menuItem}
+            onClick={() => pick(stat.label)}
+          >
+            <span className={styles.menuIcon}>
+              {stat.label === shown.label && <Icon name="check" />}
+            </span>
+            <span className={styles.menuLabel}>
+              {stat.label}: {stat.value}
+            </span>
+          </button>
+        ))}
+      </div>
+    </>
   );
 }
 
 function MenuItem({
   label,
   disabled,
+  submenu,
+  expanded,
   onClick,
+  onOpenSubmenu,
 }: {
   label: string;
   disabled?: boolean;
-  onClick: () => void;
+  submenu?: Submenu;
+  expanded?: boolean;
+  onClick?: () => void;
+  onOpenSubmenu?: (kind: Submenu, item: HTMLElement) => void;
 }) {
   return (
     <button
@@ -320,42 +634,23 @@ function MenuItem({
       role="menuitem"
       className={styles.menuItem}
       disabled={disabled}
-      onClick={onClick}
+      aria-haspopup={submenu ? 'menu' : undefined}
+      aria-expanded={submenu ? expanded : undefined}
+      data-submenu={submenu}
+      onClick={(event) => {
+        if (submenu) onOpenSubmenu?.(submenu, event.currentTarget);
+        else onClick?.();
+      }}
+      onPointerEnter={(event) => {
+        if (submenu) onOpenSubmenu?.(submenu, event.currentTarget);
+      }}
     >
-      {label}
+      <span className={styles.menuLabel}>{label}</span>
+      {submenu && (
+        <span className={styles.menuMore}>
+          <Icon name="chevron_right" />
+        </span>
+      )}
     </button>
-  );
-}
-
-function PlusIcon() {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      aria-hidden="true"
-    >
-      <path d="M12 5v14M5 12h14" />
-    </svg>
-  );
-}
-
-function ChevronIcon() {
-  return (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 10 10"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      aria-hidden="true"
-    >
-      <path d="M2 4l3 3 3-3" />
-    </svg>
   );
 }

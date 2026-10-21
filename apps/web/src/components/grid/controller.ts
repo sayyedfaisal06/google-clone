@@ -71,6 +71,11 @@ export interface ToolbarState {
   merged: boolean;
   /** The current range can be merged (more than one cell, not across frozen rows/columns). */
   canMerge: boolean;
+  /**
+   * Sheets' quick sum of the selection, for the bottom bar: Sum, Avg, Min, Max (with numbers),
+   * Count (of values, with more than one) and Count Numbers. Empty when there's nothing to sum.
+   */
+  quickSum: { label: string; value: string }[];
   /** The sheet has a filter. */
   filtered: boolean;
   /** The name box: the active cell or current range, e.g. `B2` or `B2:D5`. */
@@ -169,6 +174,7 @@ const INACTIVE: ToolbarState = {
   format: undefined,
   merged: false,
   canMerge: false,
+  quickSum: [],
   filtered: false,
   address: '',
   content: '',

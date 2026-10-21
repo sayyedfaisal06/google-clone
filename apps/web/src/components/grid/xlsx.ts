@@ -12,6 +12,7 @@ import type {
   HiddenChange,
   NoteChange,
   SizeChange,
+  TabLook,
 } from './model.ts';
 import type { CellRange } from './selection.ts';
 import { columnIndex } from './formula/tokenize.ts';
@@ -170,11 +171,11 @@ function inputOf(cell: ExcelJs.Cell): CellChange['after'] {
 /** The sheets of an .xlsx file, ready for Workbook.addSheets. */
 export async function readXlsx(
   data: ArrayBuffer,
-): Promise<{ name: string; rows: number; columns: number; content: Edit }[]> {
+): Promise<{ name: string; rows: number; columns: number; content: Edit; tab: TabLook }[]> {
   const ExcelJS = await loadExcelJs();
   const book = new ExcelJS.Workbook();
   await book.xlsx.load(data);
-  const sheets: { name: string; rows: number; columns: number; content: Edit }[] = [];
+  const sheets: { name: string; rows: number; columns: number; content: Edit; tab: TabLook }[] = [];
   book.eachSheet((ws) => {
     const cells: CellChange[] = [];
     const formats: FormatChange[] = [];
@@ -224,8 +225,11 @@ export async function readXlsx(
     const view = ws.views?.[0] as { state?: string; xSplit?: number; ySplit?: number } | undefined;
     const frozen: [number, number] =
       view?.state === 'frozen' ? [view.ySplit ?? 0, view.xSplit ?? 0] : [0, 0];
+    const tabColor = (ws.properties as { tabColor?: { argb?: string } }).tabColor?.argb;
     sheets.push({
       name: ws.name,
+      // Excel's hidden and "very hidden" sheets are both hidden here.
+      tab: { color: tabColor ? (hex(tabColor) ?? null) : null, hidden: ws.state !== 'visible' },
       rows: Math.max(rows, 1000),
       columns: Math.max(columns, 26),
       content: {
@@ -262,6 +266,8 @@ export async function writeXlsx(workbook: Workbook): Promise<Blob> {
   const book = new ExcelJS.Workbook();
   for (const sheet of workbook.sheets) {
     const ws = book.addWorksheet(sheet.name, {
+      state: sheet.tab.hidden ? 'hidden' : 'visible',
+      properties: sheet.tab.color ? { tabColor: { argb: argb(sheet.tab.color) } } : {},
       views:
         sheet.frozenRows || sheet.frozenColumns
           ? [{ state: 'frozen', xSplit: sheet.frozenColumns, ySplit: sheet.frozenRows }]

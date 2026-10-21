@@ -4,7 +4,7 @@ import { Formula } from './formula/formula.ts';
 import { renameSheetReferences } from './formula/references.ts';
 import type { CommentChange } from './comments.ts';
 import { SheetModel } from './model.ts';
-import type { CellChange, Edit } from './model.ts';
+import type { CellChange, Edit, TabLook } from './model.ts';
 import type { CellRange } from './selection.ts';
 import { editOps, opEdit, stepOps } from './wire.ts';
 import type { WireOp, WorkbookSnapshot } from './wire.ts';
@@ -25,6 +25,8 @@ export interface Step {
   /** The tabs, when sheets are added, removed or reordered. */
   sheets?: { before: readonly SheetModel[]; after: readonly SheetModel[] };
   names?: { sheet: SheetModel; before: string; after: string }[];
+  /** Tab colours and hidden sheets. */
+  tabs?: { sheet: SheetModel; before: TabLook; after: TabLook }[];
   /** The sheet to show on each side of the step. */
   show?: { before: SheetModel; after: SheetModel };
   namedRanges?: { before: readonly NamedRange[]; after: readonly NamedRange[] };
@@ -166,6 +168,15 @@ export class Workbook {
           rebuild = tabsChanged = true;
           break;
         }
+        case 'tab': {
+          const sheet = this.sheetByGid(op.s);
+          if (!sheet) break;
+          inverse.push([{ t: 'tab', s: op.s, v: sheet.tab }]);
+          sheet.tab = op.v;
+          this.#sheets = [...this.#sheets];
+          tabsChanged = true;
+          break;
+        }
         case 'names':
           inverse.push([
             {
@@ -251,7 +262,55 @@ export class Workbook {
 
   /** The sheet being shown. */
   get activeSheet(): SheetModel {
-    return this.sheetById(this.#activeId) ?? this.#sheets[0];
+    const active = this.sheetById(this.#activeId);
+    // A hidden sheet isn't shown (someone else may have hidden it).
+    return active && !active.tab.hidden
+      ? active
+      : (this.#sheets.find((sheet) => !sheet.tab.hidden) ?? this.#sheets[0]);
+  }
+
+  /** The sheets that have tabs (not hidden), in order. */
+  get visibleSheets(): readonly SheetModel[] {
+    return this.#sheets.filter((sheet) => !sheet.tab.hidden);
+  }
+
+  /** Change colour, in a sheet's tab menu (`null`: no colour), undoably. */
+  setTabColor(sheet: SheetModel, color: string | null) {
+    if (sheet.tab.color === color) return;
+    this.#apply({
+      edits: [],
+      tabs: [{ sheet, before: sheet.tab, after: { ...sheet.tab, color } }],
+    });
+  }
+
+  /**
+   * Hide sheet, in a sheet's tab menu (never the last one shown); the sheet after it shows (or the
+   * one before). Undoable.
+   */
+  hideSheet(sheet: SheetModel): boolean {
+    const visible = this.visibleSheets;
+    const index = visible.indexOf(sheet);
+    if (index === -1 || visible.length === 1) return false;
+    const active = this.activeSheet;
+    this.#apply({
+      edits: [],
+      tabs: [{ sheet, before: sheet.tab, after: { ...sheet.tab, hidden: true } }],
+      show: {
+        before: active,
+        after: active === sheet ? (visible[index + 1] ?? visible[index - 1]) : active,
+      },
+    });
+    return true;
+  }
+
+  /** Shows a hidden sheet again (picked in the all sheets menu), and goes to it. */
+  unhideSheet(sheet: SheetModel) {
+    if (!sheet.tab.hidden) return;
+    this.#apply({
+      edits: [],
+      tabs: [{ sheet, before: sheet.tab, after: { ...sheet.tab, hidden: false } }],
+      show: { before: this.activeSheet, after: sheet },
+    });
   }
 
   setActiveSheet(id: number) {
@@ -317,23 +376,25 @@ export class Workbook {
    * shows the first. Names already taken get a number: "Data (2)".
    */
   addSheets(
-    entries: { name: string; rows: number; columns: number; content: Edit }[],
+    entries: { name: string; rows: number; columns: number; content: Edit; tab?: TabLook }[],
   ): SheetModel[] {
     const taken = new Set(this.#sheets.map((sheet) => sheet.name.toLowerCase()));
-    const created = entries.map(({ name, rows, columns, content }) => {
+    const created = entries.map(({ name, rows, columns, content, tab }) => {
       let unique = name.trim() || 'Sheet';
       for (let n = 2; taken.has(unique.toLowerCase()); n++) unique = `${name} (${n})`;
       taken.add(unique.toLowerCase());
       const sheet = this.#createSheet(unique);
+      if (tab) sheet.tab = tab;
       sheet.ensureSize(rows, columns);
       sheet.write(content, 'after');
       return sheet;
     });
+    const shown = created.find((sheet) => !sheet.tab.hidden);
     if (created.length > 0) {
       this.#apply({
         edits: [],
         sheets: { before: this.#sheets, after: [...this.#sheets, ...created] },
-        show: { before: this.activeSheet, after: created[0] },
+        show: { before: this.activeSheet, after: shown ?? this.activeSheet },
       });
     }
     return created;
@@ -377,14 +438,18 @@ export class Workbook {
   /** Deletes a sheet (never the last one); references to it become #REF!. */
   deleteSheet(sheet: SheetModel): boolean {
     const index = this.#sheets.indexOf(sheet);
-    if (index === -1 || this.#sheets.length === 1) return false;
+    const visible = this.visibleSheets;
+    // A sheet with a tab stays (hidden sheets alone can't be shown).
+    if (index === -1 || (visible.length === 1 && visible[0] === sheet)) return false;
     const after = this.#sheets.filter((s) => s !== sheet);
     const active = this.activeSheet;
+    const shown = visible.indexOf(sheet);
+    const next = visible[shown - 1] ?? visible[shown + 1];
     const names = this.#namedRanges.filter((named) => named.sheet !== sheet);
     this.#apply({
       edits: this.#rewriteReferences(sheet.name, null, sheet),
       sheets: { before: this.#sheets, after },
-      show: { before: active, after: active === sheet ? after[Math.max(0, index - 1)] : active },
+      show: { before: active, after: active === sheet ? next : active },
       namedRanges:
         names.length !== this.#namedRanges.length
           ? { before: this.#namedRanges, after: names }
@@ -477,8 +542,9 @@ export class Workbook {
     const writeSheets = () => {
       if (step.sheets) this.#sheets = step.sheets[side];
       for (const change of step.names ?? []) change.sheet.name = change[side];
+      for (const change of step.tabs ?? []) change.sheet.tab = change[side];
       // A new array tells React the tabs changed.
-      if (step.names && !step.sheets) this.#sheets = [...this.#sheets];
+      if ((step.names || step.tabs) && !step.sheets) this.#sheets = [...this.#sheets];
       if (step.show) this.#activeId = step.show[side].id;
       if (step.namedRanges) this.#namedRanges = step.namedRanges[side];
     };
@@ -492,7 +558,7 @@ export class Workbook {
     // Every sheet may show values that changed (formulas read other sheets and names).
     const touched = step.namedRanges ? this.#sheets : new Set(step.edits.map((e) => e.sheet));
     for (const sheet of touched) sheet.notify();
-    if (step.sheets || step.names || step.show || step.namedRanges) this.#notify();
+    if (step.sheets || step.names || step.tabs || step.show || step.namedRanges) this.#notify();
   }
 
   #notify() {

@@ -56,7 +56,7 @@ import type {
   GridController,
   SmartChipSection,
 } from './controller.ts';
-import { dateToSerial, serialToDate } from './format.ts';
+import { dateToSerial, formatValue, numberFormat, serialToDate } from './format.ts';
 import type { Border, CellFormat, FormatType, SmartChip } from './format.ts';
 import {
   formulaReferences,
@@ -498,6 +498,47 @@ export class GridView implements GridCommands {
   // ---------------------------------------------------------------------------------------------
   // Toolbar commands (GridCommands)
 
+  /** The selection's quick sum, as Sheets works it out (numbers shown in the first one's format). */
+  #quickSum(): { label: string; value: string }[] {
+    const model = this.#model;
+    const seen = new Set<string>();
+    let count = 0;
+    let numbers = 0;
+    let sum = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    let format: CellFormat | undefined;
+    for (const range of this.#selection.ranges) {
+      for (const [row, col] of model.cellsIn(range)) {
+        const key = `${row}:${col}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const value = model.getValue(row, col);
+        if (value === null || value === '') continue;
+        count++;
+        if (typeof value !== 'number') continue;
+        if (numbers === 0) format = numberFormat(model.formatAt(row, col));
+        numbers++;
+        sum += value;
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+    }
+    const shown = (n: number) => formatValue(n, format);
+    const stats: { label: string; value: string }[] = [];
+    if (numbers > 0) {
+      stats.push(
+        { label: 'Sum', value: shown(sum) },
+        { label: 'Avg', value: shown(sum / numbers) },
+        { label: 'Min', value: shown(min) },
+        { label: 'Max', value: shown(max) },
+      );
+    }
+    if (count > 1) stats.push({ label: 'Count', value: count.toLocaleString() });
+    if (numbers > 0) stats.push({ label: 'Count Numbers', value: numbers.toLocaleString() });
+    return stats;
+  }
+
   toolbarState() {
     const { active } = this.#selection;
     const model = this.#model;
@@ -507,6 +548,7 @@ export class GridView implements GridCommands {
       format: model.formatAt(active.row, active.col),
       merged: model.merges.some((merge) => intersects(merge, range)),
       canMerge: !isSingleCell(range) && !this.#crossesFreeze(range),
+      quickSum: this.#quickSum(),
       filtered: model.filter !== null,
       address:
         model.workbook.namedRanges.find(

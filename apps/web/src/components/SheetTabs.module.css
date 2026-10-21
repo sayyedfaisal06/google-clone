@@ -1,69 +1,97 @@
+/*
+ * Sheets' bottom bar (GM3), as measured: 37px under a #c4c7c5 line, on the chrome colour; round
+ * 34px buttons; 37px tabs hanging from the line (the shown one #dde3ea, its name bold #0b57d0).
+ */
+
 .bar {
   display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: 40px;
-  padding-inline: var(--space-2);
-  background: var(--color-bg-subtle);
-  border-top: 1px solid var(--color-border);
+  align-items: flex-start;
+  height: 37px;
+  padding-left: 40px;
+  border-top: 1px solid #c4c7c5;
+  background: var(--chrome-bg, #f8fafd);
+  color: #1f1f1f;
+  font:
+    13px Roboto,
+    var(--font-sans);
 }
 
-.addButton {
+.roundButton {
+  display: grid;
+  place-items: center;
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
+  margin: 1px 3px 0;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-md);
+  border-radius: 50%;
   background: transparent;
-  color: var(--color-text-muted);
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+  color: #1f1f1f;
 
   &:hover {
-    background: var(--color-bg-emphasis);
-    color: var(--color-text);
+    background: rgb(68 71 70 / 0.08);
   }
 }
 
+/* "Add Sheet" sits left of "All Sheets", before the tabs. */
+.roundButton:first-child {
+  margin-left: -38px;
+}
+
 .tabs {
+  position: relative;
   display: flex;
-  align-items: center;
-  gap: var(--space-1);
+  align-items: flex-start;
   min-width: 0;
+  margin: -1px 2px 0;
+  padding-left: 6px;
   overflow-x: auto;
   overscroll-behavior: none;
   scrollbar-width: none;
 }
 
-.tab {
+/* A tab: its name and its menu button, with its colour as a strip along the bottom. */
+.tabWrap {
+  position: relative;
+  display: flex;
   flex: none;
-  height: 32px;
-  padding-inline: var(--space-4);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+  align-items: center;
+  height: 37px;
+  margin-right: -1px;
+  padding: 0 5px 0 11px;
+  color: #444746;
 
   &:hover {
-    background: var(--color-bg-emphasis);
-    color: var(--color-text);
+    background: rgb(68 71 70 / 0.08);
   }
 
-  &[aria-selected='true'] {
-    background: var(--color-accent-subtle);
-    color: var(--color-accent);
+  &[data-selected] {
+    background: #dde3ea;
+    color: #0b57d0;
+
+    &:hover {
+      background: #ced3da;
+    }
+
+    & .tab {
+      font-weight: 700;
+    }
   }
+
+  &[data-dragging] {
+    opacity: 0.6;
+  }
+}
+
+.tab {
+  height: 30px;
+  padding: 0 1px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 500 14px var(--font-ui);
+  white-space: nowrap;
 
   /* Inset, because the scrolling tab strip clips anything drawn outside the tab. */
   &:focus-visible {
@@ -71,48 +99,42 @@
   }
 }
 
-.tabs {
-  position: relative;
-}
-
-/* A tab and, on the selected one, its options button. */
-.tabWrap {
-  display: flex;
-  flex: none;
-  align-items: center;
-}
-
-.tab[data-dragging] {
-  opacity: 0.6;
-}
-
 .options {
-  display: inline-grid;
+  display: grid;
   place-items: center;
-  width: 20px;
-  height: 32px;
-  margin-left: -6px;
+  width: 22px;
+  height: 22px;
+  margin-left: 3px;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 50%;
   background: transparent;
-  color: var(--color-accent);
+  color: #1f1f1f;
 
   &:hover {
-    background: var(--color-bg-emphasis);
+    background: rgb(31 31 31 / 0.08);
   }
+}
+
+.colorStrip {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  left: 1px;
+  height: 4px;
 }
 
 .rename {
   flex: none;
   width: 120px;
   height: 28px;
+  margin: 4px 0 0 8px;
   padding: 0 var(--space-2);
   border: 2px solid var(--color-accent);
   border-radius: var(--radius-sm);
-  background: var(--color-bg);
-  color: var(--color-text);
-  font-size: var(--text-sm);
+  background: #fff;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
   outline: none;
 
   &[aria-invalid='true'] {
@@ -130,35 +152,145 @@
   pointer-events: none;
 }
 
-.menu {
-  position: fixed;
-  inset: auto;
-  margin: 0;
-  min-width: 160px;
-  padding: var(--space-1) 0;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg);
-  box-shadow: var(--shadow-lg);
+.scrollButtons {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 36px;
 }
 
-.menuItem {
-  display: block;
-  width: 100%;
-  padding: var(--space-2) var(--space-4);
+.scrollButton {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
+  border-radius: 50%;
   background: transparent;
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  text-align: left;
+  color: #444746;
 
-  &:hover:not(:disabled),
-  &:focus-visible {
-    background: var(--color-bg-muted);
-    outline: none;
+  &:hover:not(:disabled) {
+    background: rgb(68 71 70 / 0.08);
   }
 
   &:disabled {
-    color: var(--color-text-disabled);
+    opacity: 0.38;
   }
+}
+
+/* The quick sum, at the right end. */
+.status {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: flex-end;
+  height: 36px;
+  padding-right: 8px;
+}
+
+.quickSum {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 2px 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #0f5223;
+  font: 500 14px var(--font-ui);
+  white-space: nowrap;
+
+  &:hover {
+    background: rgb(15 82 35 / 0.08);
+  }
+}
+
+.menu {
+  position: fixed;
+  inset: auto;
+  min-width: 220px;
+  max-height: calc(100vh - 16px);
+  overflow: visible;
+  margin: 0;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.submenu {
+  position: fixed;
+  min-width: 200px;
+  padding: 6px 0;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+
+  /* The colour palette has its own padding. */
+  &:has(> :not(button)) {
+    padding: 12px;
+  }
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  text-align: left;
+  white-space: nowrap;
+
+  &:hover:not(:disabled),
+  &:focus-visible,
+  &[aria-expanded='true'] {
+    background: rgb(31 31 31 / 0.08);
+    outline: none;
+  }
+
+  &:disabled,
+  &[data-hidden] {
+    color: rgb(31 31 31 / 0.38);
+  }
+}
+
+.menuIcon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  color: #444746;
+}
+
+.menuLabel {
+  flex: 1;
+}
+
+.menuDetail {
+  color: #444746;
+  font-size: 12px;
+}
+
+.menuMore {
+  display: grid;
+  margin-right: -6px;
+  color: #444746;
+}
+
+.separator {
+  height: 1px;
+  margin: 6px 0;
+  background: #e1e3e1;
 }

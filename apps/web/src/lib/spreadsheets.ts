@@ -1,5 +1,10 @@
+import { isAxiosError } from 'axios';
+
+import type { SheetSnapshot } from '../components/grid/model.ts';
 import type { WireOp, WorkbookSnapshot } from '../components/grid/wire.ts';
+import { Workbook } from '../components/grid/workbook.ts';
 import { api } from './api.ts';
+import type { User } from './user.ts';
 
 export interface SpreadsheetSummary {
   id: string;
@@ -67,6 +72,44 @@ export function thumbnailUrl(spreadsheet: SpreadsheetSummary): string | null {
 
 export async function deleteSpreadsheet(id: string): Promise<void> {
   await api.delete(`${base}/${encodeURIComponent(id)}`);
+}
+
+/**
+ * Copy to (a sheet's tab menu in Sheets): adds a copy of a sheet ("Copy of …") to another
+ * spreadsheet, or to a new one (then it's that one's only sheet), saved there as one change so it
+ * shows for anyone who has it open.
+ */
+export async function copySheet(
+  sheet: SheetSnapshot,
+  to: string | null,
+  user: User,
+): Promise<SpreadsheetSummary> {
+  const target = to ?? (await createSpreadsheet()).id;
+  // Someone may save there first: then load it again and add the sheet on top.
+  for (let attempt = 0; ; attempt++) {
+    const loaded = await loadSpreadsheet(target);
+    const workbook = loaded.snapshot ? Workbook.fromSnapshot(loaded.snapshot) : new Workbook();
+    for (const changes of loaded.operations) workbook.applyRemote(changes.ops);
+    let name = `Copy of ${sheet.name}`;
+    for (let n = 2; workbook.sheetByName(name); n++) name = `Copy of ${sheet.name} ${n}`;
+    let gid = 0;
+    while (gid === 0 || workbook.sheetByGid(gid)) gid = Math.floor(Math.random() * 2e9) + 1;
+    const copy: SheetSnapshot = { ...sheet, gid, name, tabHidden: undefined, comments: [] };
+    const order = to ? [...workbook.sheets.map((s) => s.gid), gid] : [gid];
+    const ops: WireOp[] = [{ t: 'sheets', v: { order, added: [copy] } }];
+    try {
+      await api.post(`${base}/${encodeURIComponent(target)}/save`, {
+        sessionId: crypto.randomUUID(),
+        userId: user.id,
+        userName: user.name,
+        baseRevision: loaded.revision,
+        bundles: [ops],
+      });
+      return loaded;
+    } catch (error) {
+      if (!(isAxiosError(error) && error.response?.status === 409) || attempt >= 3) throw error;
+    }
+  }
 }
 
 export async function listVersions(id: string): Promise<VersionSummary[]> {
