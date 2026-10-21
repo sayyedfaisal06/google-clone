@@ -50,7 +50,8 @@ test('number formats from the toolbar, shortcuts and typed input', async ({ page
   );
   await page.getByRole('button', { name: 'Increase decimal places' }).click();
   await expect(cell(page, 'A1')).toHaveText('$1,234.500');
-  await page.getByRole('combobox', { name: 'Number format' }).selectOption('percent');
+  await page.getByRole('button', { name: 'More formats' }).click();
+  await page.getByRole('menuitemradio', { name: /^Percent/ }).click();
   await expect(cell(page, 'A1')).toHaveText('123,450.00%');
   // Focus returns to the grid after a toolbar action.
   await page.keyboard.press('Control+Shift+Digit1');

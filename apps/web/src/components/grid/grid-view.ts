@@ -246,6 +246,8 @@ export class GridView implements GridCommands {
   readonly #filterMenu: FilterMenu;
   readonly #noteBox: NoteBox;
   readonly #commentCard: CommentCard;
+  /** Formats picked up by paint format, for the next range selected with the pointer. */
+  #paint: (CellFormat | undefined)[][] | null = null;
   /** The cell (`row:col`) a comment is being started on (Insert > Comment), to open the card. */
   #commenting: string | null = null;
   /** Focus the comment card's box when it next shows. */
@@ -469,6 +471,7 @@ export class GridView implements GridCommands {
         ? this.#editor.text
         : editText(model.getInput(active.row, active.col), model.formatAt(active.row, active.col)),
       editing,
+      painting: this.#paint !== null,
     };
   }
 
@@ -754,6 +757,57 @@ export class GridView implements GridCommands {
 
   deleteNote() {
     this.#setNote(this.#selection.active, undefined);
+  }
+
+  /**
+   * Paint format (the toolbar's brush): picks up the selection's formats, and the next range
+   * selected with the pointer gets them, once, as in Sheets. Again (or Escape) stops.
+   */
+  paintFormat() {
+    if (this.#paint) {
+      this.#endPaint();
+      return;
+    }
+    const range = currentRange(this.#selection);
+    const formats: (CellFormat | undefined)[][] = [];
+    for (let row = range.top; row <= range.bottom; row++) {
+      const line: (CellFormat | undefined)[] = [];
+      for (let col = range.left; col <= range.right; col++)
+        line.push(this.#model.formatAt(row, col));
+      formats.push(line);
+    }
+    this.#paint = formats;
+    this.#elements.scroller.style.cursor = 'copy';
+    this.#controller?.refresh();
+  }
+
+  #applyPaint() {
+    const formats = this.#paint;
+    if (!formats) return;
+    this.#endPaint();
+    const { edit, target } = pasteEdit(this.#model, currentRange(this.#selection), {
+      rows: formats.length,
+      cols: formats[0].length,
+      input: () => null,
+      format: (r, c) => formats[r][c],
+      formatsOnly: true,
+    });
+    this.#model.ensureSize(target.bottom + 1, target.right + 1);
+    this.#apply(edit);
+    this.#selectRange(target);
+  }
+
+  #endPaint() {
+    this.#paint = null;
+    this.#elements.scroller.style.cursor = '';
+    this.#controller?.refresh();
+  }
+
+  /** Insert > Function (and the toolbar's Σ): starts the active cell's formula, `=SUM(`. */
+  insertFunction(name: string) {
+    this.#commitEdit();
+    this.#beginEdit('edit', undefined, `=${name}(`);
+    this.focus();
   }
 
   /** Insert > Comment (Ctrl+Alt+M): opens the active cell's comments, to write one. */
@@ -1789,6 +1843,7 @@ export class GridView implements GridCommands {
     if (tap && event.pointerId === tap.pointerId) {
       this.#tap = null;
       if (event.type === 'pointerup') this.#selectAt(this.#layout(), tap, false, false);
+      if (event.type === 'pointerup') this.#applyPaint();
       return;
     }
     const drag = this.#drag;
@@ -1819,6 +1874,8 @@ export class GridView implements GridCommands {
       this.#overlays.hideResizeLine();
       this.#elements.scroller.style.cursor = '';
       this.#freezeTo(drag.axis, drag.count);
+    } else if (drag.kind === 'select') {
+      this.#applyPaint();
     } else if (drag.kind === 'fill') {
       if (drag.target) {
         const toggle = IS_MAC ? event.altKey : event.ctrlKey;
@@ -2508,6 +2565,10 @@ export class GridView implements GridCommands {
         this.#apply(clearEdit(this.#model, this.#selection.ranges, currentRange(this.#selection)));
         break;
       case 'Escape':
+        if (this.#paint) {
+          this.#endPaint();
+          break;
+        }
         // Abandons a drag in progress (nothing is filled or resized when it's released).
         if (this.#drag) {
           this.#drag = null;
@@ -2715,7 +2776,7 @@ export class GridView implements GridCommands {
   };
 
   /** Starts editing the active cell; `barText` when it's being typed in the formula bar. */
-  #beginEdit(mode: 'enter' | 'edit', barText?: string) {
+  #beginEdit(mode: 'enter' | 'edit', barText?: string, text?: string) {
     const cell = this.#selection.active;
     this.#scrollIntoView(cell);
     const model = this.#model;
@@ -2724,9 +2785,10 @@ export class GridView implements GridCommands {
       editor.begin(
         mode,
         cell,
-        mode === 'edit'
-          ? editText(model.getInput(cell.row, cell.col), model.formatAt(cell.row, cell.col))
-          : undefined,
+        text ??
+          (mode === 'edit'
+            ? editText(model.getInput(cell.row, cell.col), model.formatAt(cell.row, cell.col))
+            : undefined),
       );
     } else {
       // Leave the page's selection (and focus) in the formula bar.

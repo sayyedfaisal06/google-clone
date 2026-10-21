@@ -66,6 +66,8 @@ export interface ToolbarState {
   content: string;
   /** A cell is being edited (in the cell or the formula bar). */
   editing: boolean;
+  /** Paint format is on: the next range selected gets the formats it picked up. */
+  painting: boolean;
   /** The side panel that is open, if any. */
   panel: Panel | null;
   /** The find box (Ctrl+F) or find-and-replace dialog (Ctrl+H), if open. */
@@ -74,6 +76,8 @@ export interface ToolbarState {
   session: { text: string; caret: number } | null;
   /** View zoom, 1 = 100%. */
   zoom: number;
+  /** The title and menus are hidden, leaving the toolbar (Sheets' "Hide the menus"). */
+  menusHidden: boolean;
 }
 
 /** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
@@ -81,7 +85,10 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 
 /** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
-  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder' | 'session' | 'zoom'>;
+  toolbarState(): Omit<
+    ToolbarState,
+    'active' | 'panel' | 'finder' | 'session' | 'zoom' | 'menusHidden'
+  >;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
   /** Sets format properties on the selection; `undefined` values reset them. */
@@ -95,6 +102,10 @@ export interface GridCommands {
   editNote(): void;
   deleteNote(): void;
   insertComment(): void;
+  paintFormat(): void;
+  insertFunction(name: string): void;
+  /** Freezes the first `rows` rows and `columns` columns. */
+  setFrozen(rows: number, columns: number): void;
   insertCheckbox(): void;
   insertDropdown(): void;
   setValidations(validations: Validation[]): void;
@@ -104,6 +115,8 @@ export interface GridCommands {
   /** Shows a short message in the grid. */
   showMessage(message: string): void;
   insertLines(axis: Axis, after: boolean): void;
+  /** Deletes the selected rows or columns. */
+  deleteLines(axis: Axis): void;
   /** Sorts by the active cell's column: the selected range, or the whole sheet. */
   sortBy(ascending: boolean, wholeSheet: boolean): void;
   toggleMerge(): void;
@@ -130,10 +143,12 @@ const INACTIVE: ToolbarState = {
   address: '',
   content: '',
   editing: false,
+  painting: false,
   panel: null,
   finder: null,
   session: null,
   zoom: 1,
+  menusHidden: false,
 };
 
 /**
@@ -148,6 +163,7 @@ export class GridController {
   #finder: ToolbarState['finder'] = null;
   #session: FormulaSession | null = null;
   #zoom = 1;
+  #menusHidden = false;
   /** The chart the chart editor panel edits. */
   #chartId: number | null = null;
   /** Focus the next grid to attach (after going to another sheet). */
@@ -177,7 +193,13 @@ export class GridController {
   /** Re-reads the grid's state; listeners are notified only if it changed. */
   refresh() {
     const session = this.#session && { text: this.#session.text, caret: this.#session.caret };
-    const shared = { panel: this.#panel, finder: this.#finder, session, zoom: this.#zoom };
+    const shared = {
+      panel: this.#panel,
+      finder: this.#finder,
+      session,
+      zoom: this.#zoom,
+      menusHidden: this.#menusHidden,
+    };
     const next: ToolbarState = this.#grid
       ? { active: true, ...this.#grid.toolbarState(), ...shared }
       : { ...INACTIVE, ...shared };
@@ -272,6 +294,32 @@ export class GridController {
     this.#grid?.insertComment();
   }
 
+  paintFormat() {
+    this.#grid?.paintFormat();
+    this.#grid?.focus();
+  }
+
+  /** Insert > Function: starts a formula with the function in the active cell. */
+  insertFunction(name: string) {
+    this.#grid?.insertFunction(name);
+  }
+
+  /**
+   * View > Freeze: the first `count` rows or columns, or (`'selection'`) up to the active cell's.
+   * The other axis stays as it is.
+   */
+  freeze(axis: Axis, count: number | 'selection') {
+    const grid = this.#grid;
+    if (!grid) return;
+    const sheet = this.#workbook.activeSheet;
+    const active = grid.activeRange();
+    const lines =
+      count !== 'selection' ? count : axis === 'rows' ? active.bottom + 1 : active.right + 1;
+    if (axis === 'rows') grid.setFrozen(lines, sheet.frozenColumns);
+    else grid.setFrozen(sheet.frozenRows, lines);
+    grid.focus();
+  }
+
   insertCheckbox() {
     this.#grid?.insertCheckbox();
     this.#grid?.focus();
@@ -352,6 +400,17 @@ export class GridController {
   setZoom(zoom: number) {
     this.#zoom = Math.min(4, Math.max(0.25, zoom));
     this.refresh();
+    this.#grid?.focus();
+  }
+
+  /** Hides or shows the title and menus (Ctrl+Shift+F, or the toolbar's arrow). */
+  toggleMenus() {
+    this.#menusHidden = !this.#menusHidden;
+    this.refresh();
+  }
+
+  deleteLines(axis: Axis) {
+    this.#grid?.deleteLines(axis);
     this.#grid?.focus();
   }
 

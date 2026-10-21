@@ -1,22 +1,39 @@
 import type { KeyboardEvent } from 'react';
-import { useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 
-import { currentUser, initials, setUserName, subscribeUser } from '../lib/user.ts';
 import type { SaveStatus } from '../lib/sync.ts';
+import { currentUser, initials, setUserName, subscribeUser } from '../lib/user.ts';
 import { useWorkbook } from './grid/workbook-context.ts';
+import { Icon } from './Icon.tsx';
+import type { IconName } from './Icon.tsx';
 import styles from './SpreadsheetHeader.module.css';
 
-const STATUS_TEXT: Record<SaveStatus, string> = {
-  saving: 'Saving…',
-  saved: 'All changes saved',
-  offline: 'Trying to connect…',
+const STATUS: Record<SaveStatus, { icon: IconName; label: string }> = {
+  saving: { icon: 'cloud_sync', label: 'Saving…' },
+  saved: { icon: 'cloud_done', label: 'All changes saved' },
+  offline: { icon: 'cloud_off', label: 'Trying to connect…' },
 };
 
-/** The spreadsheet's title (click to rename, for everyone) and whether changes are saved. */
+/**
+ * The spreadsheet's title (click to rename, for everyone) and whether changes are saved: a cloud
+ * after the title, as in Sheets, with "Saving…" while saving, "All changes saved" for a moment
+ * after, and "Trying to connect…" while offline.
+ */
 export function SpreadsheetTitle() {
   const { sync, controller } = useWorkbook();
-  const { title, status } = useSyncExternalStore(sync.subscribe, sync.getState);
+  const { title, status, savedAt } = useSyncExternalStore(sync.subscribe, sync.getState);
   const [draft, setDraft] = useState<string | null>(null);
+  const [justSaved, setJustSaved] = useState(false);
+
+  useEffect(() => {
+    if (savedAt === null) return;
+    const show = setTimeout(() => setJustSaved(true));
+    const hide = setTimeout(() => setJustSaved(false), 3000);
+    return () => {
+      clearTimeout(show);
+      clearTimeout(hide);
+    };
+  }, [savedAt]);
 
   function commit() {
     if (draft === null) return;
@@ -37,6 +54,8 @@ export function SpreadsheetTitle() {
   }
 
   const value = draft ?? title;
+  const shown = STATUS[status];
+  const text = status === 'saved' ? (justSaved ? shown.label : null) : shown.label;
   return (
     <div className={styles.titleRow}>
       {/* The input sizes to its text through the hidden copy behind it. */}
@@ -58,16 +77,18 @@ export function SpreadsheetTitle() {
           onKeyDown={handleKeyDown}
         />
       </span>
-      <span className={styles.status} role="status" data-status={status}>
-        {STATUS_TEXT[status]}
+      <span className={styles.status} role="status" data-status={status} title={shown.label}>
+        <Icon name={shown.icon} />
+        {text && <span className={styles.statusText}>{text}</span>}
+        {!text && <span className={styles.srOnly}>{shown.label}</span>}
       </span>
     </div>
   );
 }
 
 /**
- * The header's right side: who else has the spreadsheet open, version history, all comments, and
- * this browser's guest (click to change the name others see).
+ * The header's right side, as in Sheets: who else has the spreadsheet open, version history, all
+ * comments, and this browser's guest (click to change the name others see).
  */
 export function SpreadsheetActions() {
   const { sync, controller } = useWorkbook();
@@ -115,9 +136,7 @@ export function SpreadsheetActions() {
         aria-pressed={panel === 'version-history'}
         onClick={() => toggle('version-history')}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 3" />
-        </svg>
+        <Icon name="history" size={24} />
       </button>
       <button
         type="button"
@@ -127,9 +146,7 @@ export function SpreadsheetActions() {
         aria-pressed={panel === 'comments'}
         onClick={() => toggle('comments')}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M4 4h16v12H8l-4 4V4zM8 9h8M8 12h5" />
-        </svg>
+        <Icon name="comment" size={24} />
       </button>
       <UserButton />
     </div>

@@ -1,6 +1,7 @@
+/* Sheets' page chrome (GM3): header and toolbar on #f8fafd, then the sheet. */
+
 .layout {
-  --header-height: 64px;
-  --toolbar-height: 48px;
+  --chrome-bg: #f8fafd;
 
   display: grid;
   grid-template-areas:
@@ -8,29 +9,35 @@
     'toolbar'
     'main';
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: var(--header-height) var(--toolbar-height) minmax(0, 1fr);
+  grid-template-rows: 64px 54px minmax(0, 1fr);
   /* Fixed to the viewport so the header stays put and only the main area scrolls. */
   height: 100svh;
+  background: var(--chrome-bg);
+
+  &[data-menus='hidden'] {
+    grid-template-areas:
+      'toolbar'
+      'main';
+    grid-template-rows: 54px minmax(0, 1fr);
+  }
 }
 
 .header {
   grid-area: header;
   display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding-right: var(--space-4);
-  background: var(--color-bg);
-  border-bottom: 1px solid var(--color-border);
+  align-items: flex-start;
+  padding-right: 12px;
+  background: var(--chrome-bg);
 }
 
-/* The logo, in a 64px square, goes back to the home page (as Sheets' does). */
+/* The 36px logo in the top-left 64px square goes back to the home page (as Sheets' does). */
 .home {
   display: grid;
   place-items: center;
   flex-shrink: 0;
   width: 54px;
   height: 64px;
-  padding-left: 10px;
+  padding-left: 4px;
 }
 
 .headerMain {
@@ -38,6 +45,7 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  padding-top: 8px;
 }
 
 .toolbar {
@@ -47,4 +55,5 @@
 .main {
   grid-area: main;
   overflow: auto;
+  background: var(--color-bg);
 }

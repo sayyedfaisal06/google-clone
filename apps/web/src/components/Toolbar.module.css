@@ -1,104 +1,235 @@
+/*
+ * Sheets' toolbar (GM3), as measured: a #f0f4f9 bar with 28px rounded ends, 40px tall, inset
+ * 6px 16px 8px; 28px buttons (1px margin) with 20px #444746 icons; separators 20px high.
+ */
+
+.wrapper {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 6px 16px 8px;
+  background: var(--chrome-bg, #f8fafd);
+}
+
 .toolbar {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
-  padding-inline: var(--space-4);
-  overflow-x: auto;
-  scrollbar-width: thin;
-  background: var(--color-bg-muted);
-  border-bottom: 1px solid var(--color-border);
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 8px;
+  border-radius: 28px;
+  background: #f0f4f9;
+  color: #444746;
+  font-family: var(--font-ui);
 }
 
-.button,
-.select {
-  flex-shrink: 0;
-  height: 32px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text);
-  font-size: var(--text-md);
-  transition: background-color var(--duration-fast) var(--ease-standard);
-
-  &:hover:not(:disabled) {
-    background: var(--color-bg-emphasis);
-  }
-
-  &:disabled {
-    color: var(--color-text-disabled);
-  }
-}
-
-.button {
-  display: inline-flex;
+.groups {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 2px;
-  min-width: 32px;
-  padding: 0 var(--space-2);
-  font-weight: var(--weight-medium);
-
-  &[aria-pressed='true'] {
-    background: var(--color-accent-subtle);
-    color: var(--color-accent);
-  }
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
 }
 
-.arrow {
-  font-size: var(--text-xs);
-}
-
-.select {
-  padding: 0 var(--space-2);
-}
-
-.fontFamily {
-  width: 128px;
-}
-
-.fontSize {
+.group {
+  display: flex;
+  align-items: center;
   flex-shrink: 0;
-  width: 40px;
-  height: 28px;
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg);
-  color: var(--color-text);
-  font-size: var(--text-md);
-  text-align: center;
 }
 
-.bold {
-  font-weight: 700;
-}
-
-.italic {
-  font-style: italic;
-  font-family: Georgia, serif;
-}
-
-.strikethrough {
-  text-decoration: line-through;
-}
-
-.underline {
-  text-decoration: underline;
-}
-
-.chevron {
-  width: 10px;
-  height: 10px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
+.contents {
+  display: contents;
 }
 
 .divider {
   flex-shrink: 0;
   width: 1px;
   height: 20px;
-  margin-inline: var(--space-1);
-  background: var(--color-border-strong);
+  margin: 0 4px;
+  background: #c7c7c7;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 28px;
+  height: 28px;
+  margin: 0 1px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #444746;
+  font: 500 14px var(--font-ui);
+
+  &:hover:not(:disabled) {
+    background: rgb(68 71 70 / 0.08);
+  }
+
+  &[aria-pressed='true'] {
+    background: #d3e3fd;
+    color: #041e49;
+  }
+
+  &:disabled {
+    opacity: 0.38;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
+  }
+}
+
+/* The narrow arrow after a menu button's icon or text. */
+.dropArrow {
+  display: grid;
+  width: 12px;
+  margin-right: -4px;
+  overflow: hidden;
+  place-items: center;
+
+  & svg {
+    flex-shrink: 0;
+  }
+}
+
+.textTrigger {
+  padding: 0 2px;
+  white-space: nowrap;
+}
+
+.zoom .textTrigger {
+  min-width: 38px;
+  text-align: left;
+}
+
+.fontFamily {
+  display: inline-block;
+  width: 86px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+
+.fontSize {
+  flex-shrink: 0;
+  width: 34px;
+  height: 24px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  text-align: center;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+    background: #fff;
+  }
+}
+
+/* "Search the menus": a magnifier that widens into a box when focused. */
+.menuSearch {
+  position: relative;
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+
+.menuSearchIcon {
+  position: absolute;
+  top: 4px;
+  left: 6px;
+  display: grid;
+  pointer-events: none;
+}
+
+.menuSearchInput {
+  width: 32px;
+  height: 28px;
+  padding: 0 7px 0 32px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  cursor: pointer;
+  transition: width var(--duration-normal) var(--ease-standard);
+
+  &::placeholder {
+    color: transparent;
+  }
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
+
+  &:focus {
+    width: 220px;
+    border-color: var(--color-accent);
+    background: #fff;
+    cursor: text;
+    outline: none;
+
+    &::placeholder {
+      color: #444746;
+    }
+  }
+}
+
+.menuSearchList {
+  position: absolute;
+  top: 34px;
+  left: 0;
+  z-index: 60;
+  width: 360px;
+  max-height: 420px;
+  overflow-y: auto;
+  padding: 6px 0;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.menuSearchOption {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  padding: 4px 16px 4px 12px;
+  color: #1f1f1f;
+  font-size: 14px;
+  cursor: pointer;
+
+  &[aria-selected='true'] {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.menuSearchOptionIcon {
+  display: grid;
+  flex-shrink: 0;
+  width: 20px;
+  color: #444746;
+}
+
+.menuSearchOptionText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.menuSearchPath,
+.menuSearchShortcut {
+  color: #444746;
+  font-size: 12px;
 }
 
 /* Menus opened from the toolbar (top layer, placed under their button by ToolbarPopover). */
@@ -106,12 +237,81 @@
   position: fixed;
   inset: auto;
   margin: 0;
-  padding: var(--space-2);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg);
-  color: var(--color-text);
-  box-shadow: var(--shadow-lg);
+  padding: 8px;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  font-family: var(--font-ui);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+
+  &:has(.menuList) {
+    padding: 6px 0;
+  }
+}
+
+.menuList {
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.functions {
+  min-width: 160px;
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  padding: 0 16px 0 12px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  text-align: left;
+  white-space: nowrap;
+
+  &:hover,
+  &:focus-visible {
+    background: rgb(31 31 31 / 0.08);
+    outline: none;
+  }
+}
+
+.menuItemIcon {
+  display: grid;
+  flex-shrink: 0;
+  width: 20px;
+  color: #444746;
+}
+
+.menuItemLabel {
+  flex: 1;
+}
+
+.menuItemDetail {
+  margin-left: 32px;
+  color: #444746;
+}
+
+.menuSeparator {
+  height: 1px;
+  margin: 6px 0;
+  background: #e1e3e1;
+}
+
+/* The groups that didn't fit, in a row under the "More" button. */
+.overflow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  max-width: min(720px, calc(100vw - 32px));
 }
 
 .palette {
@@ -123,14 +323,14 @@
 .menuButton {
   height: 28px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 4px;
   background: transparent;
-  color: var(--color-text);
-  font-size: var(--text-sm);
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
   text-align: left;
 
   &:hover {
-    background: var(--color-bg-muted);
+    background: rgb(31 31 31 / 0.08);
   }
 }
 
@@ -153,7 +353,7 @@
   }
 
   &[aria-selected='true'] {
-    box-shadow: inset 0 0 0 2px var(--color-bg);
+    box-shadow: inset 0 0 0 2px #fff;
   }
 }
 
@@ -161,7 +361,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: var(--text-sm);
+  font-size: 13px;
 
   & input {
     width: 32px;
@@ -174,8 +374,7 @@
 
 .borders {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  gap: 8px;
 }
 
 .borderTargets {
@@ -186,9 +385,36 @@
 
 .borderOptions {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 1px solid #e1e3e1;
+}
+
+/* The colour and style pickers: the icon is the button, the native control sits over it. */
+.borderColor,
+.borderStyle {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  color: #444746;
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
+
+  & input,
+  & select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
 }
 
 .choices {

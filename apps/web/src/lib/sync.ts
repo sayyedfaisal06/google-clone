@@ -44,6 +44,8 @@ export type SaveStatus = 'saved' | 'saving' | 'offline';
 export interface SyncState {
   title: string;
   status: SaveStatus;
+  /** When changes were last all saved (after saving some), for "All changes saved". */
+  savedAt: number | null;
   collaborators: readonly Collaborator[];
 }
 
@@ -103,7 +105,7 @@ export class SyncClient {
     this.#revision = loaded.revision;
     this.#snapshotRevision = loaded.snapshotRevision;
     this.#hasThumbnail = loaded.thumbnailAt !== null;
-    this.#state = { title: loaded.title, status: 'saved', collaborators: [] };
+    this.#state = { title: loaded.title, status: 'saved', savedAt: null, collaborators: [] };
   }
 
   /** Starts saving changes and listening for others'. */
@@ -437,8 +439,11 @@ export class SyncClient {
   #update() {
     const status: SaveStatus =
       !this.#connected || this.#failed ? 'offline' : this.#pending.length > 0 ? 'saving' : 'saved';
-    if (status !== this.#state.status) this.#setState({ status });
-    else for (const listener of this.#listeners) listener();
+    if (status === this.#state.status) {
+      for (const listener of this.#listeners) listener();
+    } else if (status === 'saved' && this.#state.status === 'saving') {
+      this.#setState({ status, savedAt: Date.now() });
+    } else this.#setState({ status });
   }
 
   #setState(patch: Partial<SyncState>) {

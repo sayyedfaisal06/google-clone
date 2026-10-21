@@ -1,6 +1,7 @@
 import type { ReactNode, ToggleEvent } from 'react';
 import { useId, useRef } from 'react';
 
+import { Icon } from '../Icon.tsx';
 import styles from '../Toolbar.module.css';
 
 interface ToolbarPopoverProps {
@@ -9,6 +10,11 @@ interface ToolbarPopoverProps {
   /** What the button shows. */
   trigger: ReactNode;
   disabled?: boolean;
+  /** Show a drop-down arrow after the trigger (Sheets' menus do; its colour pickers don't). */
+  arrow?: boolean;
+  /** Pressed look (e.g. the filter button while the sheet has a filter). */
+  pressed?: boolean;
+  className?: string;
   /** Roving tabindex props from the toolbar. */
   control: { tabIndex: number; onFocus: () => void };
   /** The popover's content; `close` hides it. */
@@ -24,6 +30,9 @@ export function ToolbarPopover({
   label,
   trigger,
   disabled,
+  arrow = true,
+  pressed,
+  className,
   control,
   children,
 }: ToolbarPopoverProps) {
@@ -50,7 +59,8 @@ export function ToolbarPopover({
       <button
         ref={buttonRef}
         type="button"
-        className={styles.button}
+        className={className ? `${styles.button} ${className}` : styles.button}
+        aria-pressed={pressed}
         aria-label={label}
         title={label}
         aria-haspopup="dialog"
@@ -59,9 +69,11 @@ export function ToolbarPopover({
         {...control}
       >
         {trigger}
-        <svg className={styles.chevron} viewBox="0 0 10 10" aria-hidden="true">
-          <path d="M2 4l3 3 3-3" />
-        </svg>
+        {arrow && (
+          <span className={styles.dropArrow}>
+            <Icon name="arrow_drop_down" />
+          </span>
+        )}
       </button>
       <div
         ref={popoverRef}

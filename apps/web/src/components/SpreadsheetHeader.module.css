@@ -1,9 +1,9 @@
 .titleRow {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: 4px;
   min-width: 0;
-  height: 30px;
+  height: 26px;
 }
 
 /* A grid cell holding the input and, invisibly, its text: the input takes the text's width. */
@@ -21,22 +21,22 @@
   &::after,
   & > input {
     grid-area: 1 / 1;
-    padding: 2px 6px;
-    font: inherit;
-    font-size: 18px;
+    padding: 1px 6px;
+    border: 1px solid transparent;
+    font: 18px/22px var(--font-ui);
   }
 }
 
+/* As Sheets' title: Google Sans 18px, a border on hover, blue while editing. */
 .title {
   width: 100%;
   min-width: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: 4px;
   background: transparent;
-  color: var(--color-text);
+  color: #1f1f1f;
 
   &:hover {
-    border-color: var(--color-border-strong);
+    border-color: #747775;
   }
 
   &:focus {
@@ -46,20 +46,30 @@
 }
 
 .status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
-  color: var(--color-text-muted);
-  font-size: var(--text-xs);
+  padding: 0 4px;
+  color: #444746;
+  font: 12px var(--font-ui);
 
   &[data-status='offline'] {
     color: var(--color-danger);
   }
 }
 
+.statusText {
+  white-space: nowrap;
+}
+
 .actions {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 4px;
+  height: 60px;
   margin-left: auto;
+  padding-left: 16px;
 }
 
 .people {
@@ -79,7 +89,7 @@
   place-items: center;
   width: 32px;
   height: 32px;
-  border: 2px solid var(--color-bg);
+  border: 2px solid var(--chrome-bg, #fff);
   border-radius: 50%;
   color: #fff;
   font-size: var(--text-xs);
@@ -100,27 +110,16 @@
 .iconButton {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: 40px;
+  height: 40px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--color-text-muted);
-
-  & svg {
-    width: 20px;
-    height: 20px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
+  color: #444746;
 
   &:hover {
-    background: var(--color-bg-muted);
-    color: var(--color-text);
+    background: rgb(68 71 70 / 0.08);
   }
 
   &[aria-pressed='true'] {
