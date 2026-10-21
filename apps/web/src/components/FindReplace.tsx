@@ -25,12 +25,21 @@ const OPTION_LABELS: { key: keyof Omit<FindOptions, 'allSheets'>; label: string 
  * Sheets' find box (Ctrl+F: a query, "N of M" and next/previous) and, in `replace` mode, the find
  * and replace dialog (Ctrl+H: replacement, where to search, options, Replace and Replace all).
  */
-export function FindReplace({ mode }: { mode: 'find' | 'replace' }) {
+export function FindReplace({
+  mode,
+  initialQuery = '',
+}: {
+  mode: 'find' | 'replace';
+  /** Looked for as it opens. */
+  initialQuery?: string;
+}) {
   const { controller } = useWorkbook();
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [replacement, setReplacement] = useState('');
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
-  const [matches, setMatches] = useState<FindMatch[]>([]);
+  const [matches, setMatches] = useState<FindMatch[]>(() =>
+    initialQuery ? controller.findMatches(initialQuery, DEFAULT_OPTIONS) : [],
+  );
   const [index, setIndex] = useState(-1);
   const [message, setMessage] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);

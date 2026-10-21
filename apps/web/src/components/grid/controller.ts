@@ -72,6 +72,8 @@ export interface ToolbarState {
   panel: Panel | null;
   /** The find box (Ctrl+F) or find-and-replace dialog (Ctrl+H), if open. */
   finder: 'find' | 'replace' | null;
+  /** What the find box was opened to look for (from the menu search's "Find in document"). */
+  finderQuery: string;
   /** A formula being typed for a cell on another sheet (see FormulaSession). */
   session: { text: string; caret: number } | null;
   /** View zoom, 1 = 100%. */
@@ -87,7 +89,7 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 export interface GridCommands {
   toolbarState(): Omit<
     ToolbarState,
-    'active' | 'panel' | 'finder' | 'session' | 'zoom' | 'menusHidden'
+    'active' | 'panel' | 'finder' | 'finderQuery' | 'session' | 'zoom' | 'menusHidden'
   >;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
@@ -146,6 +148,7 @@ const INACTIVE: ToolbarState = {
   painting: false,
   panel: null,
   finder: null,
+  finderQuery: '',
   session: null,
   zoom: 1,
   menusHidden: false,
@@ -161,6 +164,7 @@ export class GridController {
   #state: ToolbarState = INACTIVE;
   #panel: Panel | null = null;
   #finder: ToolbarState['finder'] = null;
+  #finderQuery = '';
   #session: FormulaSession | null = null;
   #zoom = 1;
   #menusHidden = false;
@@ -196,6 +200,7 @@ export class GridController {
     const shared = {
       panel: this.#panel,
       finder: this.#finder,
+      finderQuery: this.#finderQuery,
       session,
       zoom: this.#zoom,
       menusHidden: this.#menusHidden,
@@ -464,8 +469,10 @@ export class GridController {
     this.refresh();
   }
 
-  openFinder(mode: 'find' | 'replace') {
+  /** Opens the find box (or find and replace), looking for `query` if given. */
+  openFinder(mode: 'find' | 'replace', query = '') {
     this.#finder = mode;
+    this.#finderQuery = query;
     this.refresh();
   }
 

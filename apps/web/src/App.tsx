@@ -18,7 +18,10 @@ function App() {
   const { workbook, controller } = useWorkbook();
   const sheets = useSyncExternalStore(workbook.subscribe, () => workbook.sheets);
   const activeSheet = useSyncExternalStore(workbook.subscribe, () => workbook.activeSheet);
-  const { panel, finder } = useSyncExternalStore(controller.subscribe, controller.getState);
+  const { panel, finder, finderQuery } = useSyncExternalStore(
+    controller.subscribe,
+    controller.getState,
+  );
 
   return (
     <div className={styles.workbook}>
@@ -27,7 +30,7 @@ function App() {
         <div id={panelId} className={styles.sheet} role="tabpanel" aria-label={activeSheet.name}>
           {/* Each sheet's model keeps its data, sizes, history, scroll position and selection. */}
           <Grid key={activeSheet.id} model={activeSheet} controller={controller} />
-          {finder && <FindReplace mode={finder} />}
+          {finder && <FindReplace key={finderQuery} mode={finder} initialQuery={finderQuery} />}
         </div>
         {panel === 'conditional-formatting' && (
           <ConditionalFormatPanel key={activeSheet.id} sheet={activeSheet} />
