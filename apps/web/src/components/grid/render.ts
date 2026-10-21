@@ -112,7 +112,10 @@ const CHIP_PADDING = 8;
 const CHIP_GAP = 4;
 const CHIP_ARROW = 8;
 
-/** Where a cell's chips go, left to right from the cell's left padding (as Sheets lays them out). */
+/**
+ * Where a cell's chips go, left to right from the cell's left padding (as Sheets lays them out).
+ * With nothing chosen, one empty chip fills the cell, its arrow at the right.
+ */
 export function chipBoxes(
   chips: readonly CellChip[],
   cell: Box,
@@ -122,11 +125,15 @@ export function chipBoxes(
   const size = fontSizeOf(format);
   const height = Math.round(size * 1.3);
   const y = alignedTop(cell, height, format);
+  if (chips.length === 0) {
+    const x = cell.x + CELL_PADDING.left;
+    const width = Math.max(CHIP_ARROW + 12, cell.width - CELL_PADDING.left - CELL_PADDING.right);
+    return [{ x, y, width, height, textX: x + CHIP_PADDING, arrowX: x + width - 6 - CHIP_ARROW }];
+  }
   const font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
-  const shown = chips.length > 0 ? chips : [{ text: '', fill: '', color: '' }];
   let x = cell.x + CELL_PADDING.left;
-  return shown.map((chip, i) => {
-    const last = i === shown.length - 1;
+  return chips.map((chip, i) => {
+    const last = i === chips.length - 1;
     const text = chip.text ? textWidth(chip.text, font) : 0;
     const arrow = last ? (chip.text ? CHIP_GAP : 0) + CHIP_ARROW + 6 : CHIP_PADDING;
     const width = CHIP_PADDING + text + arrow;
