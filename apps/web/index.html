@@ -16,6 +16,48 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // Reloading a spreadsheet shows it as it was left until the app has drawn it again (the way
+      // Sheets shows a sheet's first screen from the server), so the page doesn't blink. The
+      // spreadsheet's page keeps the picture when it's left, and takes it away once it's drawn.
+      (() => {
+        try {
+          const saved = JSON.parse(sessionStorage.getItem('reload-snapshot') || 'null');
+          sessionStorage.removeItem('reload-snapshot');
+          if (
+            !saved ||
+            saved.path !== location.pathname ||
+            saved.width !== innerWidth ||
+            saved.height !== innerHeight ||
+            Date.now() - saved.at > 60000
+          )
+            return;
+          const style = document.createElement('style');
+          style.id = 'reload-snapshot-style';
+          style.textContent = saved.css;
+          document.head.append(style);
+          const snapshot = document.createElement('div');
+          snapshot.id = 'reload-snapshot';
+          snapshot.inert = true;
+          snapshot.style.cssText =
+            'position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;overflow:hidden;background:#fff';
+          snapshot.innerHTML = saved.html;
+          document.body.append(snapshot);
+          for (const element of snapshot.querySelectorAll('[data-snapshot-scroll]')) {
+            const [top, left] = element.dataset.snapshotScroll.split(',');
+            element.scrollTop = Number(top);
+            element.scrollLeft = Number(left);
+          }
+          // In case the app doesn't get as far as drawing it.
+          setTimeout(() => {
+            snapshot.remove();
+            style.remove();
+          }, 10000);
+        } catch {
+          // No picture: the page loads as usual.
+        }
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

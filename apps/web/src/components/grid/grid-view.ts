@@ -469,13 +469,18 @@ export class GridView implements GridCommands {
     if (session?.sheet === model) this.#resumeSession(session);
   }
 
-  destroy() {
-    this.#commitEdit();
+  /** Keeps the selection and scroll position in the sheet's model, to show it the same again. */
+  keepView() {
     this.#model.viewState = {
       selection: this.#selection,
       scrollLeft: this.#scrollPosition.left,
       scrollTop: this.#scrollPosition.top,
     };
+  }
+
+  destroy() {
+    this.#commitEdit();
+    this.keepView();
     cancelAnimationFrame(this.#frame);
     cancelAnimationFrame(this.#autoScrollFrame);
     this.#listeners.abort();

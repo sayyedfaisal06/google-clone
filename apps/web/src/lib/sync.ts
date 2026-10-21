@@ -17,6 +17,8 @@ const SAVE_DELAY_MS = 200;
 const MAX_BUNDLES = 100;
 /** Waits between attempts after a failed save, doubling up to the last. */
 const RETRY_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
+/** How long after "leaving" the page a lost connection still isn't shown (in case it stays). */
+const LEAVING_MS = 3_000;
 /** A snapshot is uploaded after this many revisions, or this long after the last one. */
 const SNAPSHOT_REVISIONS = 50;
 const SNAPSHOT_MS = 5 * 60 * 1000;
@@ -90,6 +92,9 @@ export class SyncClient {
   #failed = false;
   #events: EventSource | null = null;
   #connected = false;
+  /** The page is being left or reloaded: its connection closing then isn't shown as lost. */
+  #leaving = false;
+  #leavingTimer = 0;
   #reconnectTimer = 0;
   #selection: PresenceSelection | null = null;
   #sentSelection = '';
@@ -429,7 +434,17 @@ export class SyncClient {
   };
 
   #onBeforeUnload = (event: BeforeUnloadEvent) => {
-    if (this.#pending.length > 0) event.preventDefault();
+    if (this.#pending.length > 0) {
+      event.preventDefault();
+      return;
+    }
+    this.#leaving = true;
+    // Still here after a while (the page wasn't left after all): show the connection again.
+    clearTimeout(this.#leavingTimer);
+    this.#leavingTimer = window.setTimeout(() => {
+      this.#leaving = false;
+      this.#update();
+    }, LEAVING_MS);
   };
 
   #url(path: string): string {
@@ -438,7 +453,11 @@ export class SyncClient {
 
   #update() {
     const status: SaveStatus =
-      !this.#connected || this.#failed ? 'offline' : this.#pending.length > 0 ? 'saving' : 'saved';
+      (!this.#connected && !this.#leaving) || this.#failed
+        ? 'offline'
+        : this.#pending.length > 0
+          ? 'saving'
+          : 'saved';
     if (status === this.#state.status) {
       for (const listener of this.#listeners) listener();
     } else if (status === 'saved' && this.#state.status === 'saving') {

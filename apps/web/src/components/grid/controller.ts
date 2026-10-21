@@ -167,6 +167,8 @@ export interface GridCommands {
   /** Whether focus moving to `element` stays in the grid. */
   contains(element: Element): boolean;
   focus(): void;
+  /** Keeps the selection and scroll position in the sheet's model (as when it's hidden). */
+  keepView(): void;
 }
 
 const INACTIVE: ToolbarState = {
@@ -280,6 +282,11 @@ export class GridController {
 
   focusGrid() {
     this.#grid?.focus();
+  }
+
+  /** Keeps the shown sheet's selection and scroll position in its model. */
+  keepView() {
+    this.#grid?.keepView();
   }
 
   setFormat(type: FormatType) {
