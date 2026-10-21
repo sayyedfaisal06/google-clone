@@ -83,7 +83,14 @@ import { NoteBox } from './note-box.ts';
 import { currentUser } from '../../lib/user.ts';
 import { CommentCard } from './comment-card.ts';
 import type { CommentChange } from './comments.ts';
-import { FILTER_BUTTON, FILTER_BUTTON_INSET, HIDDEN_MARKER, paintGrid } from './render.ts';
+import {
+  checkboxBox,
+  chipBoxes,
+  FILTER_BUTTON,
+  FILTER_BUTTON_INSET,
+  HIDDEN_MARKER,
+  paintGrid,
+} from './render.ts';
 import type { CellMarks } from './render.ts';
 import {
   addRange,
@@ -104,7 +111,17 @@ import type { CellPosition, CellRange, Selection } from './selection.ts';
 import type { StructureChange } from './structure.ts';
 import { lineMap, mapRange } from './structure.ts';
 import { FunctionHint, FunctionSuggestions } from './suggestions.ts';
-import { dropdownOptions, invalidMessage, isValid, validationAt } from './validation.ts';
+import {
+  chipColors,
+  chosenValues,
+  dropdownOptions,
+  invalidMessage,
+  isChecked,
+  isDropdown,
+  isValid,
+  validationAt,
+} from './validation.ts';
+import type { DropdownRule } from './validation.ts';
 import type { Validation } from './validation.ts';
 import { cellFont, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
@@ -944,55 +961,101 @@ export class GridView implements GridCommands {
     this.#apply(builder.build({ validations }) ?? { validations });
   }
 
-  /** Insert > Dropdown: a dropdown on the selection, with two options to edit (as in Sheets). */
-  insertDropdown() {
+  /**
+   * Insert > Dropdown: a dropdown of chips on the selection, with two options to fill in (as in
+   * Sheets) or a preset's options and colours. Returns its id.
+   */
+  insertDropdown(
+    options: [string, string][] = [
+      ['Option 1', ''],
+      ['Option 2', ''],
+    ],
+  ): number {
     const model = this.#model;
     const id = Math.max(0, ...model.validations.map((v) => v.id)) + 1;
+    const colors = Object.fromEntries(options.filter(([, color]) => color));
     this.setValidations([
       ...model.validations,
       {
         id,
         ranges: [...this.#selection.ranges],
-        rule: { kind: 'list', values: ['Option 1', 'Option 2'] },
+        rule: { kind: 'list', values: options.map(([value]) => value), colors, style: 'chip' },
         reject: true,
       },
     ]);
+    return id;
   }
 
-  /** Ticks (or unticks, if the active cell is ticked) the checkboxes in the selection. */
+  /**
+   * Ticks (or unticks, if the active cell is ticked) the checkboxes in the selection, writing
+   * TRUE/FALSE or their custom checked/unchecked values.
+   */
   #toggleCheckboxes() {
     const model = this.#model;
     const { active } = this.#selection;
-    const tick = model.getValue(active.row, active.col) !== true;
+    const activeRule = validationAt(model, active.row, active.col)?.rule;
+    const tick = !(
+      activeRule?.kind === 'checkbox' &&
+      isChecked(activeRule, model.getValue(active.row, active.col))
+    );
     const builder = new EditBuilder(model);
     for (const range of this.#selection.ranges) {
       for (let row = range.top; row <= range.bottom; row++) {
         for (let col = range.left; col <= range.right; col++) {
-          if (validationAt(model, row, col)?.rule.kind === 'checkbox') {
-            builder.setInput(row, col, tick);
-          }
+          const rule = validationAt(model, row, col)?.rule;
+          if (rule?.kind !== 'checkbox') continue;
+          if (rule.checked === undefined) builder.setInput(row, col, tick);
+          else
+            builder.setInput(
+              row,
+              col,
+              parseInput((tick ? rule.checked : rule.unchecked) ?? '').value,
+            );
         }
       }
     }
     this.#apply(builder.build({ range: currentRange(this.#selection) }));
   }
 
-  /** Opens the active cell's dropdown (data validation list) under it. */
+  /** A chip-style dropdown cell's chips: its chosen options, in their colours. */
+  #chipsAt(rule: DropdownRule, row: number, col: number) {
+    return chosenValues(rule, this.#model.getValue(row, col)).map((text) => {
+      const colors = chipColors(rule.colors?.[text]);
+      return { text, fill: colors.fill, color: colors.text };
+    });
+  }
+
+  /**
+   * Opens the active cell's dropdown by it: its options as chips (or text), the chosen ones ticked,
+   * and a pencil to edit the dropdown in the rules panel.
+   */
   #openDropdown() {
     const model = this.#model;
     const { active } = this.#selection;
     const validation = validationAt(model, active.row, active.col);
-    if (!validation) return;
-    const layout = this.#layout();
+    const rule = validation?.rule;
+    if (!validation || !isDropdown(rule)) return;
     this.#scrollIntoView(active);
+    const layout = this.#layout();
     const zoom = this.#zoom;
-    this.#dropdown.open(
-      layout.colX(active.col) * zoom,
-      layout.rowY(active.row + 1) * zoom + 2,
-      dropdownOptions(model, validation.rule),
-      model.getDisplay(active.row, active.col)?.text ?? '',
-      (value) => this.#apply(inputEdit(model, active, value)),
-    );
+    const options = dropdownOptions(model, rule).map((value) => {
+      const colors = chipColors(rule.colors?.[value]);
+      return { value, fill: colors.fill, color: colors.text };
+    });
+    const multiple = (rule.multiple ?? false) && (rule.style ?? 'chip') === 'chip';
+    this.#dropdown.open({
+      anchor: {
+        left: layout.colX(active.col) * zoom,
+        top: layout.rowY(active.row) * zoom,
+        bottom: layout.rowY(active.row + 1) * zoom,
+      },
+      options,
+      chosen: chosenValues(rule, model.getValue(active.row, active.col)),
+      chips: (rule.style ?? 'chip') === 'chip',
+      multiple,
+      onChange: (values) => this.#apply(inputEdit(model, active, values.join(', '))),
+      onEdit: this.#controller ? () => this.#controller?.editValidation(validation.id) : null,
+    });
   }
 
   /** A checkbox or dropdown arrow under a point (in a cell with data validation), if any. */
@@ -1006,17 +1069,33 @@ export class GridView implements GridCommands {
     if (!rule || rule.kind === 'condition') return null;
     const cell = { row: hit.row, col: hit.col };
     const left = layout.colX(hit.col);
-    const right = layout.colX(hit.col + 1);
     const top = layout.rowY(hit.row);
-    const bottom = layout.rowY(hit.row + 1);
+    // The cell's box as drawn (without its gridlines), for the same geometry as the painter.
+    const box = {
+      x: left,
+      y: top,
+      width: layout.colX(hit.col + 1) - left - 1,
+      height: layout.rowY(hit.row + 1) - top - 1,
+    };
+    const inside = (b: { x: number; y: number; width: number; height: number }) =>
+      point.x >= b.x && point.x <= b.x + b.width && point.y >= b.y && point.y <= b.y + b.height;
+    const format = this.#style(hit.row, hit.col);
     if (rule.kind === 'checkbox') {
-      const x = (left + right) / 2;
-      const y = (top + bottom) / 2;
-      return Math.abs(point.x - x) <= 9 && Math.abs(point.y - y) <= 9
-        ? { kind: 'checkbox', cell }
-        : null;
+      return inside(checkboxBox(box, format)) ? { kind: 'checkbox', cell } : null;
     }
-    return point.x >= right - 18 ? { kind: 'dropdown', cell } : null;
+    const style = rule.style ?? 'chip';
+    if (style === 'chip') {
+      const chips = chipBoxes(
+        this.#chipsAt(rule, hit.row, hit.col),
+        box,
+        format,
+        this.#theme.fontFamily,
+      );
+      return chips.some(inside) ? { kind: 'dropdown', cell } : null;
+    }
+    return style === 'arrow' && point.x >= box.x + box.width - 18
+      ? { kind: 'dropdown', cell }
+      : null;
   }
 
   /**
@@ -1301,9 +1380,13 @@ export class GridView implements GridCommands {
     this.#growIfNearEnd(layout);
   }
 
-  /** What a cell shows; a checkbox shows no text (it's drawn as a box, see #marks). */
+  /**
+   * What a cell shows; a checkbox, or a dropdown shown as chips, shows no text (they're drawn
+   * instead, see #marks).
+   */
   #display = (row: number, col: number) => {
-    if (validationAt(this.#model, row, col)?.rule.kind === 'checkbox') {
+    const rule = validationAt(this.#model, row, col)?.rule;
+    if (rule?.kind === 'checkbox' || (isDropdown(rule) && (rule.style ?? 'chip') === 'chip')) {
       return { text: '', align: 'center' as const };
     }
     return this.#model.getDisplay(row, col);
@@ -1338,8 +1421,13 @@ export class GridView implements GridCommands {
             if (validationAt(model, row, col) !== validation) continue;
             const value = model.getValue(row, col);
             const found = mark(row, col);
-            if (validation.rule.kind === 'checkbox') found.checkbox = value === true;
-            else if (validation.rule.kind !== 'condition') found.dropdown = true;
+            const { rule } = validation;
+            if (rule.kind === 'checkbox') found.checkbox = isChecked(rule, value);
+            else if (isDropdown(rule)) {
+              const style = rule.style ?? 'chip';
+              if (style === 'chip') found.chips = this.#chipsAt(rule, row, col);
+              else if (style === 'arrow') found.dropdown = true;
+            }
             if (!isValid(model, validation, row, col, value)) found.invalid = true;
           }
         }

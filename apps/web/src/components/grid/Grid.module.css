@@ -413,37 +413,112 @@
 .dropdown {
   position: absolute;
   z-index: 6;
-  min-width: 140px;
-  max-height: 240px;
-  overflow-y: auto;
-  padding: var(--space-1) 0;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg);
-  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  max-width: 320px;
+  max-height: 320px;
+  padding: 6px 0;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
   outline: none;
 }
 
+.dropdownSearch {
+  height: 32px;
+  margin: 2px 8px 6px;
+  padding: 0 8px;
+  border: 1px solid #c4c7c5;
+  border-radius: 4px;
+  font: inherit;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+}
+
+.dropdownOptions {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* One option: its chip (or text), and a tick when it's chosen. */
 .dropdownOption {
-  padding: var(--space-1) var(--space-3);
-  color: var(--color-text);
-  font-size: var(--text-sm);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px 4px 16px;
   cursor: pointer;
 
   &:hover,
   &[data-active] {
-    background: var(--color-bg-muted);
+    background: rgb(31 31 31 / 0.08);
   }
+}
 
-  &[aria-selected='true'] {
-    font-weight: var(--weight-semibold);
+.dropdownChip {
+  overflow: hidden;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdownText {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdownCheck {
+  display: grid;
+  margin-left: auto;
+  color: #444746;
+
+  &[hidden] {
+    display: none;
   }
 }
 
 .dropdownEmpty {
-  padding: var(--space-1) var(--space-3);
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  padding: 6px 16px;
+  color: #444746;
+}
+
+.dropdownFooter {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  padding: 4px 8px 0;
+  border-top: 1px solid #e1e3e1;
+}
+
+.dropdownEdit {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #444746;
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
 }
 
 /* A short message at the bottom of the grid (e.g. rejected input). */

@@ -321,3 +321,150 @@
   flex-wrap: wrap;
   gap: var(--space-2);
 }
+
+/* The data validation rules panel. */
+.ruleTitle {
+  font-weight: var(--weight-medium);
+}
+
+.chipPreview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.chip {
+  max-width: 120px;
+  overflow: hidden;
+  padding: 1px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.optionRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+
+  & .input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  &[data-dragging] {
+    opacity: 0.5;
+  }
+}
+
+.dragHandle {
+  display: grid;
+  color: #747775;
+  cursor: grab;
+}
+
+.colorButton {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 0 0 6px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg);
+  color: #444746;
+}
+
+.colorDot {
+  width: 18px;
+  height: 18px;
+  border: 1px solid rgb(0 0 0 / 0.1);
+  border-radius: 50%;
+}
+
+.colorPopover {
+  position: fixed;
+  inset: auto;
+  display: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 12px;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+
+  &:popover-open {
+    display: flex;
+  }
+}
+
+.swatchGrid {
+  display: grid;
+  grid-template-columns: repeat(8, 24px);
+  gap: 6px;
+}
+
+.chipSwatch {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: var(--weight-medium);
+
+  &:hover,
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+}
+
+.textButton {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--color-accent);
+  font: inherit;
+  font-weight: var(--weight-medium);
+
+  &:hover {
+    background: rgb(11 87 208 / 0.08);
+  }
+}
+
+.disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: var(--weight-medium);
+  text-align: left;
+}

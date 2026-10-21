@@ -1,4 +1,5 @@
 import {
+  CELL_FONT_SIZE,
   CELL_H_INSET,
   CELL_PADDING,
   HEADER_HEIGHT,
@@ -37,7 +38,14 @@ const COMMENT_MARK = '#fbbc04';
 export const FILTER_BUTTON = 16;
 export const FILTER_BUTTON_INSET = 3;
 
-/** What a cell shows besides its text: corner marks, a dropdown arrow, a checkbox. */
+/** A chip in a cell (a dropdown option shown as a chip), with its colours. */
+export interface CellChip {
+  text: string;
+  fill: string;
+  color: string;
+}
+
+/** What a cell shows besides its text: corner marks, a dropdown arrow or chips, a checkbox. */
 export interface CellMarks {
   /** Has a note: a black corner, top right. */
   note?: boolean;
@@ -45,10 +53,147 @@ export interface CellMarks {
   comment?: boolean;
   /** Fails its data validation: a red corner, top right. */
   invalid?: boolean;
-  /** Has a dropdown (data validation list): an arrow at the right. */
+  /** Has a dropdown with the arrow style: an arrow at the right. */
   dropdown?: boolean;
+  /** Has a dropdown with the chip style: the chosen options (none: an empty chip). */
+  chips?: readonly CellChip[];
   /** Is a checkbox: whether it's ticked. */
   checkbox?: boolean;
+}
+
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** A content box's top in a cell, per the cell's vertical alignment (bottom by default). */
+function alignedTop(cell: Box, height: number, format: CellFormat | undefined): number {
+  const vertical = format?.verticalAlign ?? 'bottom';
+  if (vertical === 'top') return cell.y + CELL_PADDING.top;
+  if (vertical === 'middle') return cell.y + Math.round((cell.height - height) / 2);
+  return cell.y + cell.height - height - CELL_PADDING.bottom;
+}
+
+/**
+ * Where a checkbox goes in its cell (`cell` excludes the gridlines): Sheets' 16px box, growing
+ * with the font size, placed by the cell's alignment (centred by default).
+ */
+export function checkboxBox(cell: Box, format: CellFormat | undefined): Box {
+  const size = Math.round((16 * fontSizeOf(format)) / CELL_FONT_SIZE);
+  const align = format?.align ?? 'center';
+  const x =
+    align === 'left'
+      ? cell.x + CELL_PADDING.left
+      : align === 'right'
+        ? cell.x + cell.width - size - CELL_PADDING.right
+        : cell.x + Math.round((cell.width - size) / 2);
+  return { x, y: alignedTop(cell, size, format), width: size, height: size };
+}
+
+/** A chip's box and where its text starts; the last chip has the dropdown arrow. */
+export interface ChipBox extends Box {
+  textX: number;
+  arrowX: number | null;
+}
+
+const CHIP_PADDING = 8;
+const CHIP_GAP = 4;
+const CHIP_ARROW = 8;
+
+/** Where a cell's chips go, left to right from the cell's left padding (as Sheets lays them out). */
+export function chipBoxes(
+  chips: readonly CellChip[],
+  cell: Box,
+  format: CellFormat | undefined,
+  fontFamily: string,
+): ChipBox[] {
+  const size = fontSizeOf(format);
+  const height = Math.round(size * 1.3);
+  const y = alignedTop(cell, height, format);
+  const font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
+  const shown = chips.length > 0 ? chips : [{ text: '', fill: '', color: '' }];
+  let x = cell.x + CELL_PADDING.left;
+  return shown.map((chip, i) => {
+    const last = i === shown.length - 1;
+    const text = chip.text ? textWidth(chip.text, font) : 0;
+    const arrow = last ? (chip.text ? CHIP_GAP : 0) + CHIP_ARROW + 6 : CHIP_PADDING;
+    const width = CHIP_PADDING + text + arrow;
+    const box = {
+      x,
+      y,
+      width,
+      height,
+      textX: x + CHIP_PADDING,
+      arrowX: last ? x + width - 6 - CHIP_ARROW : null,
+    };
+    x += width + CHIP_GAP;
+    return box;
+  });
+}
+
+/**
+ * Sheets' checkbox, drawn from its paths in a 16px box: a rounded square that is a 1.75px frame
+ * when unticked, and filled with the tick cut out of it when ticked.
+ */
+function paintCheckbox(ctx: CanvasRenderingContext2D, box: Box, checked: boolean, color: string) {
+  ctx.save();
+  ctx.translate(box.x, box.y);
+  ctx.scale(box.width / 16, box.height / 16);
+  const path = new Path2D();
+  path.roundRect(0, 0, 16, 16, 1.78);
+  if (checked) {
+    path.moveTo(6.125, 12.25);
+    path.lineTo(1.75, 7.875);
+    path.lineTo(2.98375, 6.64125);
+    path.lineTo(6.125, 9.77375);
+    path.lineTo(12.76625, 3.1325);
+    path.lineTo(14, 4.375);
+    path.closePath();
+  } else {
+    path.rect(1.75, 1.75, 12.25, 12.25);
+  }
+  ctx.fillStyle = color;
+  ctx.fill(path, 'evenodd');
+  ctx.restore();
+}
+
+/** Chips with rounded ends (radius up to 8px), their text, and the arrow in the last one. */
+function paintChips(
+  ctx: CanvasRenderingContext2D,
+  chips: readonly CellChip[],
+  cell: Box,
+  format: CellFormat | undefined,
+  fontFamily: string,
+) {
+  const boxes = chipBoxes(chips, cell, format, fontFamily);
+  const size = fontSizeOf(format);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(cell.x, cell.y, cell.width, cell.height);
+  ctx.clip();
+  ctx.font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
+  ctx.textBaseline = 'middle';
+  boxes.forEach((box, i) => {
+    const chip = chips[i] ?? { text: '', fill: '#e8eaed', color: '#000000' };
+    ctx.fillStyle = chip.fill;
+    ctx.beginPath();
+    ctx.roundRect(box.x, box.y, box.width, box.height, Math.min(box.height / 2, 8));
+    ctx.fill();
+    ctx.fillStyle = chip.color;
+    if (chip.text) ctx.fillText(chip.text, box.textX, box.y + box.height / 2 + size * 0.04);
+    if (box.arrowX !== null) {
+      const cy = box.y + box.height / 2;
+      ctx.beginPath();
+      ctx.moveTo(box.arrowX, cy - 2);
+      ctx.lineTo(box.arrowX + CHIP_ARROW, cy - 2);
+      ctx.lineTo(box.arrowX + CHIP_ARROW / 2, cy + 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+  });
+  ctx.restore();
 }
 
 export interface PaintInput {
@@ -277,26 +422,11 @@ function paintMarks(input: PaintInput, pane: Pane) {
       ctx.closePath();
       ctx.fill();
     }
+    const cell = { x: left, y: top, width: right - left, height: bottom - top };
+    const format = input.style(merge?.top ?? row, merge?.left ?? col);
+    if (mark.chips) paintChips(ctx, mark.chips, cell, format, input.fontFamily);
     if (mark.checkbox !== undefined) {
-      const size = Math.min(14, bottom - top - 4, right - left - 4);
-      const x = Math.round((left + right - size) / 2) + 0.5;
-      const y = Math.round((top + bottom - size) / 2) + 0.5;
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = mark.checkbox ? theme.accent : theme.headerText;
-      ctx.fillStyle = mark.checkbox ? theme.accent : theme.background;
-      ctx.beginPath();
-      ctx.roundRect(x, y, size, size, 2);
-      ctx.fill();
-      ctx.stroke();
-      if (mark.checkbox) {
-        ctx.strokeStyle = theme.background;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x + size * 0.22, y + size * 0.52);
-        ctx.lineTo(x + size * 0.42, y + size * 0.72);
-        ctx.lineTo(x + size * 0.78, y + size * 0.3);
-        ctx.stroke();
-      }
+      paintCheckbox(ctx, checkboxBox(cell, format), mark.checkbox, format?.color ?? theme.text);
     }
   }
   ctx.restore();

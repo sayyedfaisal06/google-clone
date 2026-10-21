@@ -70,6 +70,11 @@ export interface ToolbarState {
   painting: boolean;
   /** The side panel that is open, if any. */
   panel: Panel | null;
+  /**
+   * The data validation rule (by id) the rules panel should open, and a count that goes up with
+   * each request (so asking again reopens it).
+   */
+  editValidation: { id: number; request: number } | null;
   /** The find box (Ctrl+F) or find-and-replace dialog (Ctrl+H), if open. */
   finder: 'find' | 'replace' | null;
   /** What the find box was opened to look for (from the menu search's "Find in document"). */
@@ -89,7 +94,14 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 export interface GridCommands {
   toolbarState(): Omit<
     ToolbarState,
-    'active' | 'panel' | 'finder' | 'finderQuery' | 'session' | 'zoom' | 'menusHidden'
+    | 'active'
+    | 'panel'
+    | 'editValidation'
+    | 'finder'
+    | 'finderQuery'
+    | 'session'
+    | 'zoom'
+    | 'menusHidden'
   >;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
@@ -109,7 +121,8 @@ export interface GridCommands {
   /** Freezes the first `rows` rows and `columns` columns. */
   setFrozen(rows: number, columns: number): void;
   insertCheckbox(): void;
-  insertDropdown(): void;
+  /** Adds a dropdown to the selection (with these options, or two to fill in); returns its id. */
+  insertDropdown(options?: [string, string][]): number;
   setValidations(validations: Validation[]): void;
   insertChart(): void;
   setChart(chart: SheetChart): void;
@@ -147,6 +160,7 @@ const INACTIVE: ToolbarState = {
   editing: false,
   painting: false,
   panel: null,
+  editValidation: null,
   finder: null,
   finderQuery: '',
   session: null,
@@ -165,6 +179,7 @@ export class GridController {
   #panel: Panel | null = null;
   #finder: ToolbarState['finder'] = null;
   #finderQuery = '';
+  #editValidation: ToolbarState['editValidation'] = null;
   #session: FormulaSession | null = null;
   #zoom = 1;
   #menusHidden = false;
@@ -199,6 +214,7 @@ export class GridController {
     const session = this.#session && { text: this.#session.text, caret: this.#session.caret };
     const shared = {
       panel: this.#panel,
+      editValidation: this.#editValidation,
       finder: this.#finder,
       finderQuery: this.#finderQuery,
       session,
@@ -331,8 +347,19 @@ export class GridController {
   }
 
   /** Insert > Dropdown: adds one to the selection and opens the rules to edit its options. */
-  insertDropdown() {
-    this.#grid?.insertDropdown();
+  /**
+   * Insert > Dropdown: adds one to the selection and opens it in the rules panel to fill in its
+   * options, as Sheets does; a preset (Project status, Priority, …) comes with its options.
+   */
+  insertDropdown(options?: [string, string][]) {
+    const id = this.#grid?.insertDropdown(options);
+    if (id !== undefined && !options) this.editValidation(id);
+    else this.#grid?.focus();
+  }
+
+  /** Opens a data validation rule in the rules panel (the dropdown list's pencil). */
+  editValidation(id: number) {
+    this.#editValidation = { id, request: (this.#editValidation?.request ?? 0) + 1 };
     this.openPanel('data-validation');
   }
 
@@ -393,6 +420,7 @@ export class GridController {
 
   closePanel() {
     this.#panel = null;
+    this.#editValidation = null;
     this.refresh();
     this.#grid?.focus();
   }

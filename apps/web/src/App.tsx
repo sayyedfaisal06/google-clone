@@ -18,7 +18,7 @@ function App() {
   const { workbook, controller } = useWorkbook();
   const sheets = useSyncExternalStore(workbook.subscribe, () => workbook.sheets);
   const activeSheet = useSyncExternalStore(workbook.subscribe, () => workbook.activeSheet);
-  const { panel, finder, finderQuery } = useSyncExternalStore(
+  const { panel, editValidation, finder, finderQuery } = useSyncExternalStore(
     controller.subscribe,
     controller.getState,
   );
@@ -38,7 +38,11 @@ function App() {
         {panel === 'named-ranges' && <NamedRangesPanel />}
         {panel === 'chart' && <ChartEditorPanel key={activeSheet.id} sheet={activeSheet} />}
         {panel === 'data-validation' && (
-          <DataValidationPanel key={activeSheet.id} sheet={activeSheet} />
+          <DataValidationPanel
+            key={`${activeSheet.id}:${editValidation?.request ?? 0}`}
+            sheet={activeSheet}
+            editId={editValidation?.id ?? null}
+          />
         )}
         {panel === 'comments' && <CommentsPanel />}
         {panel === 'version-history' && <VersionHistoryPanel />}
