@@ -438,7 +438,8 @@ function paintCells(input: PaintInput, pane: Pane) {
     );
     const mergeAt = (row: number, col: number) => findMerge(merges, row, col);
 
-    paintFills(input, pane, rowEdges, colEdges, merges);
+    const slants = findSlants(input, pane);
+    paintFills(input, pane, rowEdges, colEdges, merges, slants);
 
     // Lay out text first: overflowing text hides the gridlines it covers.
     const runs: TextRun[] = [];
@@ -447,9 +448,36 @@ function paintCells(input: PaintInput, pane: Pane) {
       const i = r - pane.rowStart;
       const height = rowEdges[i + 1] - rowEdges[i];
       if (height <= 0) continue;
-      layoutRow(input, pane, r, rowEdges[i], height, input.merges, { runs, hiddenBoundaries });
+      layoutRow(input, pane, r, rowEdges[i], height, input.merges, slants, {
+        runs,
+        hiddenBoundaries,
+      });
     }
     for (const merge of merges) layoutMerge(input, pane, merge, runs);
+    // A slanted cell's top runs over the column(s) it leans into, hiding their gridlines.
+    for (const [key, angle] of slants) {
+      const [row, col] = key.split(':').map(Number);
+      const shape = slantShape(input, pane, slants, row, col, angle);
+      let hidden = hiddenBoundaries.get(row);
+      if (!hidden) {
+        hidden = new Set();
+        hiddenBoundaries.set(row, hidden);
+      }
+      // Boundary `b` is the left edge of column `b`.
+      if (shape.shiftRight > 0) {
+        const reach = shape.right + shape.shiftRight;
+        for (let b = col + 1; b <= layout.columns.count; b++) {
+          if (layout.paneX(b, pane.scrolledX) >= reach) break;
+          hidden.add(b);
+        }
+      } else if (shape.shift < 0) {
+        const reach = shape.left + shape.shift;
+        for (let b = col; b > 0; b--) {
+          if (layout.paneX(b, pane.scrolledX) <= reach) break;
+          hidden.add(b);
+        }
+      }
+    }
 
     const half = lineWidth / 2;
     const gridlines = new Path2D();
@@ -498,7 +526,8 @@ function paintCells(input: PaintInput, pane: Pane) {
     ctx.strokeStyle = theme.gridLine;
     ctx.stroke(gridlines);
 
-    paintBorders(input, pane);
+    paintBorders(input, pane, slants);
+    paintSlantedBorders(input, pane, slants);
     paintText(ctx, dpr, runs);
     paintMarks(input, pane);
     paintFilterButtons(input, pane);
@@ -611,9 +640,77 @@ function paintFilterButtons(input: PaintInput, pane: Pane) {
   ctx.restore();
 }
 
+/** Slanted cells by `row:col`, with their text's angle (radians, anticlockwise). */
+type Slants = ReadonlyMap<string, number>;
+
+/** How many columns either side of a pane a slanted cell is looked for (its top can reach in). */
+const SLANT_REACH = 3;
+
+/**
+ * The pane's slanted cells. Tilted text in a cell with a left or right border slants the cell, as
+ * Sheets draws it: its fill and side borders lean with the text (stacked text, merged and empty
+ * cells, and cells without side borders stay upright).
+ */
+function findSlants(input: PaintInput, pane: Pane): Map<string, number> {
+  const { layout } = input;
+  const slants = new Map<string, number>();
+  const first = Math.max(0, pane.colStart - SLANT_REACH);
+  const last = Math.min(layout.columns.count, pane.colEnd + SLANT_REACH);
+  for (let row = pane.rowStart; row < pane.rowEnd; row++) {
+    if (layout.rows.size(row) === 0) continue;
+    for (let col = first; col < last; col++) {
+      const format = input.style(row, col);
+      const rotation = format?.rotation;
+      if (typeof rotation !== 'number' || rotation === 0) continue;
+      if (!format?.borders?.left && !format?.borders?.right) continue;
+      if (layout.columns.size(col) === 0 || !input.display(row, col)?.text) continue;
+      if (findMerge(input.merges, row, col)) continue;
+      slants.set(`${row}:${col}`, (rotation * Math.PI) / 180);
+    }
+  }
+  return slants;
+}
+
+/**
+ * A slanted cell's outline (CSS px): its bottom edge is its own, its top edge is shifted by the row
+ * height / tan(angle) (right when the text tilts up), and its top right corner meets a slanted
+ * neighbour's top left one.
+ */
+function slantShape(
+  input: PaintInput,
+  pane: Pane,
+  slants: Slants,
+  row: number,
+  col: number,
+  angle: number,
+) {
+  const { layout } = input;
+  const top = layout.paneY(row, pane.scrolledY);
+  const bottom = layout.paneY(row + 1, pane.scrolledY);
+  const shift = (a: number) => ((bottom - top) * Math.cos(a)) / Math.sin(a);
+  const next = slants.get(`${row}:${col + 1}`);
+  return {
+    left: layout.paneX(col, pane.scrolledX),
+    right: layout.paneX(col + 1, pane.scrolledX),
+    top,
+    bottom,
+    shift: shift(angle),
+    shiftRight: shift(next ?? angle),
+  };
+}
+
+/** The nearest upright cell to a slanted one on the side it leans away from (it shows there). */
+function uprightBeside(input: PaintInput, slants: Slants, row: number, col: number, angle: number) {
+  const step = Math.sin(angle) > 0 ? -1 : 1;
+  let other = col + step;
+  while (slants.has(`${row}:${other}`)) other += step;
+  return other >= 0 && other < input.layout.columns.count ? other : null;
+}
+
 /**
  * Cell backgrounds. Each is extended up and left over the gridlines before it (gridlines sit in the
- * last pixel of the previous row/column), and gridlines are drawn on top, as in Sheets.
+ * last pixel of the previous row/column), and gridlines are drawn on top, as in Sheets. A slanted
+ * cell's box shows the cell it leans away from, and its slanted shape is filled over that.
  */
 function paintFills(
   input: PaintInput,
@@ -621,6 +718,7 @@ function paintFills(
   rowEdges: number[],
   colEdges: number[],
   merges: readonly CellRange[],
+  slants: Slants,
 ) {
   const { ctx, dpr, layout } = input;
   const px = (cssPx: number) => Math.round(cssPx * dpr);
@@ -639,7 +737,9 @@ function paintFills(
     if (rowEdges[i + 1] === rowEdges[i]) continue;
     for (let c = pane.colStart; c < pane.colEnd; c++) {
       if (findMerge(merges, r, c)) continue;
-      const color = input.style(r, c)?.fill;
+      const angle = slants.get(`${r}:${c}`);
+      const beside = angle === undefined ? c : uprightBeside(input, slants, r, c, angle);
+      const color = beside === null ? undefined : input.style(r, beside)?.fill;
       const j = c - pane.colStart;
       if (color) fill(color, colEdges[j], rowEdges[i], colEdges[j + 1], rowEdges[i + 1]);
     }
@@ -654,6 +754,36 @@ function paintFills(
       layout.paneX(merge.right + 1, pane.scrolledX),
       layout.paneY(merge.bottom + 1, pane.scrolledY),
     );
+  }
+  for (const [key, angle] of slants) {
+    const [row, col] = key.split(':').map(Number);
+    const { left, right, top, bottom, shift, shiftRight } = slantShape(
+      input,
+      pane,
+      slants,
+      row,
+      col,
+      angle,
+    );
+    const band = { top: px(top) - lineWidth, bottom: px(bottom) };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, band.top, ctx.canvas.width, band.bottom - band.top);
+    ctx.clip();
+    // Each side, from below the row to above it (the clip trims it to the row).
+    const height = bottom - top;
+    const at = (x: number, lean: number, y: number) => x + ((bottom - y) / height) * lean;
+    const below = bottom + 2;
+    const above = top - 2;
+    ctx.fillStyle = input.style(row, col)?.fill ?? input.theme.background;
+    ctx.beginPath();
+    ctx.moveTo(px(at(left, shift, below)) - lineWidth, px(below));
+    ctx.lineTo(px(at(left, shift, above)) - lineWidth, px(above));
+    ctx.lineTo(px(at(right, shiftRight, above)), px(above));
+    ctx.lineTo(px(at(right, shiftRight, below)), px(below));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
 }
 
@@ -693,8 +823,25 @@ function outranks(a: Border, b: Border): boolean {
   );
 }
 
-/** Explicit cell borders, over the gridlines. Lines of one style are stroked as one path. */
-function paintBorders(input: PaintInput, pane: Pane) {
+/** A border's line width and dash pattern in device px (a double border is two of these lines). */
+function borderLine(style: Border['style'], dpr: number, lineWidth: number) {
+  return {
+    width: style === 'double' ? lineWidth : Math.max(1, Math.round(BORDER_WIDTH[style] * dpr)),
+    dash:
+      style === 'dotted'
+        ? [lineWidth, lineWidth]
+        : style === 'dashed'
+          ? [3 * lineWidth, 2 * lineWidth]
+          : [],
+  };
+}
+
+/**
+ * Explicit cell borders, over the gridlines. Lines of one style are stroked as one path. A slanted
+ * cell draws its own side and top borders (see paintSlantedBorders): upright side borders beside it
+ * are left out, and its box's top shows the top border of the cell it leans away from.
+ */
+function paintBorders(input: PaintInput, pane: Pane, slants: Slants) {
   const { ctx, dpr, layout } = input;
   const px = (cssPx: number) => Math.round(cssPx * dpr);
   const lineWidth = Math.max(1, Math.round(dpr));
@@ -719,11 +866,24 @@ function paintBorders(input: PaintInput, pane: Pane) {
       if (!borders) continue;
       // Inside a merged cell only its outline counts.
       const merge = findMerge(input.merges, r, c);
-      if (borders.top && (!merge || r === merge.top)) put(horizontal, r, c, borders.top);
+      const slanted = (col: number) => slants.has(`${r}:${col}`);
+      const angle = slants.get(`${r}:${c}`);
+      const beside = angle === undefined ? null : uprightBeside(input, slants, r, c, angle);
+      const top =
+        angle === undefined
+          ? borders.top
+          : beside === null
+            ? undefined
+            : input.style(r, beside)?.borders?.top;
+      if (top && (!merge || r === merge.top)) put(horizontal, r, c, top);
       if (borders.bottom && (!merge || r === merge.bottom))
         put(horizontal, r + 1, c, borders.bottom);
-      if (borders.left && (!merge || c === merge.left)) put(vertical, c, r, borders.left);
-      if (borders.right && (!merge || c === merge.right)) put(vertical, c + 1, r, borders.right);
+      if (borders.left && (!merge || c === merge.left) && !slanted(c) && !slanted(c - 1)) {
+        put(vertical, c, r, borders.left);
+      }
+      if (borders.right && (!merge || c === merge.right) && !slanted(c) && !slanted(c + 1)) {
+        put(vertical, c + 1, r, borders.right);
+      }
     }
   }
   if (horizontal.size === 0 && vertical.size === 0) return;
@@ -732,17 +892,10 @@ function paintBorders(input: PaintInput, pane: Pane) {
   const add = (border: Border, across: boolean, edge: number, from: number, to: number) => {
     const style = border.style;
     // Lines are centred on the gridline they replace; a double border is two thin lines.
-    const width =
-      style === 'double' ? lineWidth : Math.max(1, Math.round(BORDER_WIDTH[style] * dpr));
+    const { width, dash } = borderLine(style, dpr, lineWidth);
     const span = style === 'double' ? 3 * lineWidth : width;
     const start = edge - lineWidth - Math.floor((span - lineWidth) / 2);
     const offsets = style === 'double' ? [0, 2 * lineWidth] : [0];
-    const dash =
-      style === 'dotted'
-        ? [lineWidth, lineWidth]
-        : style === 'dashed'
-          ? [3 * lineWidth, 2 * lineWidth]
-          : [];
     const key = `${width}|${dash.join()}|${border.color}`;
     let entry = paths.get(key);
     if (!entry) {
@@ -784,6 +937,69 @@ function paintBorders(input: PaintInput, pane: Pane) {
   ctx.restore();
 }
 
+/**
+ * A slanted cell's borders, as Sheets draws them: its left and right borders along its slanted
+ * sides and its top border along its shifted top (its bottom border stays upright). Where two
+ * slanted cells meet, the right one's left border is the line between them.
+ */
+function paintSlantedBorders(input: PaintInput, pane: Pane, slants: Slants) {
+  if (slants.size === 0) return;
+  const { ctx, dpr } = input;
+  const px = (cssPx: number) => Math.round(cssPx * dpr);
+  const lineWidth = Math.max(1, Math.round(dpr));
+  const half = lineWidth / 2;
+  for (const [key, angle] of slants) {
+    const [row, col] = key.split(':').map(Number);
+    const borders = input.style(row, col)?.borders;
+    if (!borders) continue;
+    const { left, right, top, bottom, shift, shiftRight } = slantShape(
+      input,
+      pane,
+      slants,
+      row,
+      col,
+      angle,
+    );
+    // A slanted neighbour on the right draws the line between them.
+    const rightBorder = slants.has(`${row}:${col + 1}`) ? undefined : borders.right;
+    // In device px, centred on the gridline pixel before each edge.
+    const line = (
+      border: Border,
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      extend: boolean,
+    ) => {
+      const { width, dash } = borderLine(border.style, dpr, lineWidth);
+      const [ax, ay, bx, by] = [px(x1) - half, px(y1) - half, px(x2) - half, px(y2) - half];
+      const [dx, dy] = extend ? [bx - ax, by - ay] : [0, 0];
+      const length = Math.hypot(bx - ax, by - ay) || 1;
+      // A double border is two lines, either side of the edge.
+      const offsets = border.style === 'double' ? [-lineWidth, lineWidth] : [0];
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = border.color;
+      ctx.beginPath();
+      for (const offset of offsets) {
+        const [ox, oy] = [(-(by - ay) / length) * offset, ((bx - ax) / length) * offset];
+        ctx.moveTo(ax - dx + ox, ay - dy + oy);
+        ctx.lineTo(bx + dx + ox, by + dy + oy);
+      }
+      ctx.stroke();
+    };
+    ctx.save();
+    // The sides run past the row both ways and are trimmed to it.
+    ctx.beginPath();
+    ctx.rect(0, px(top) - 2 * lineWidth, ctx.canvas.width, px(bottom) - px(top) + 2 * lineWidth);
+    ctx.clip();
+    if (borders.left) line(borders.left, left, bottom, left + shift, top, true);
+    if (rightBorder) line(rightBorder, right, bottom, right + shiftRight, top, true);
+    if (borders.top) line(borders.top, left + shift, top, right + shiftRight, top, false);
+    ctx.restore();
+  }
+}
+
 /** x for a line of `textWidth` in a region, per alignment (centred text doesn't spill). */
 function textX(align: Alignment, left: number, width: number, textWidth: number): number {
   if (align === 'right') return left + width - CELL_PADDING.right - GRIDLINE - textWidth;
@@ -805,9 +1021,13 @@ function layoutText(
   lines: string[],
   widths: number[],
   region: Rect,
+  slanted = false,
 ) {
   if (format?.rotation) {
-    layoutRotated(input, runs, align, format, format.rotation, font, lines, widths, region);
+    const { rotation } = format;
+    if (slanted && rotation !== 'vertical') {
+      layoutSlanted(input, runs, align, format, rotation, font, lines, widths, region);
+    } else layoutRotated(input, runs, align, format, rotation, font, lines, widths, region);
     return;
   }
   const size = fontSizeOf(format);
@@ -948,6 +1168,90 @@ function layoutRotated(
 }
 
 /**
+ * Tilted text in a slanted cell, as Sheets places it: the lines run parallel to the cell's slanted
+ * sides, against its left or right side (or midway) by the alignment, at the bottom, middle or top
+ * of the row; clipped to the row and the cell's slanted shape's width.
+ */
+function layoutSlanted(
+  input: PaintInput,
+  runs: TextRun[],
+  align: Alignment,
+  format: CellFormat,
+  rotation: number,
+  font: string,
+  lines: string[],
+  widths: number[],
+  region: Rect,
+) {
+  const size = fontSizeOf(format);
+  const lineHeight = size * LINE_HEIGHT;
+  const angle = (rotation * Math.PI) / 180;
+  const sin = Math.sin(angle);
+  const cos = Math.cos(angle);
+  const width = Math.max(...widths);
+  const depth = lines.length * lineHeight;
+  const bottom = region.y + region.height;
+  // The lines' "down" is (sin, cos): positions across the cell are measured along it. The block of
+  // lines starts at `across` (its first line's top) and is `depth` deep.
+  const side = (x: number) => x * sin + bottom * cos;
+  const leftSide = side(region.x);
+  const rightSide = side(region.x + region.width);
+  const thickness = (border: Border | undefined) => (border ? BORDER_WIDTH[border.style] : 0);
+  const leftInset = CELL_PADDING.left * Math.abs(sin) + thickness(format.borders?.left);
+  const rightInset =
+    (CELL_PADDING.right + GRIDLINE) * Math.abs(sin) + thickness(format.borders?.right);
+  const across =
+    align === 'center'
+      ? (leftSide + rightSide - depth) / 2
+      : sin > 0
+        ? align === 'right'
+          ? rightSide - rightInset - depth
+          : leftSide + leftInset
+        : align === 'right'
+          ? rightSide + rightInset
+          : leftSide - leftInset - depth;
+  // How far above and below the first line's top left corner the block reaches.
+  const above = Math.min(0, -width * sin);
+  const below = Math.max(0, -width * sin) + depth * cos;
+  const vertical = format.verticalAlign ?? 'bottom';
+  const room = region.height - CELL_PADDING.top - CELL_PADDING.bottom;
+  const y =
+    vertical === 'top' || below - above > room
+      ? region.y + CELL_PADDING.top - above
+      : vertical === 'middle'
+        ? region.y + (region.height - GRIDLINE - (below - above)) / 2 - above
+        : bottom - CELL_PADDING.bottom - below;
+  const x = (across - y * cos) / sin;
+  const shift = (region.height * cos) / sin;
+  const left = Math.min(region.x, region.x + shift);
+  const clip = {
+    x: left,
+    y: region.y,
+    width: Math.max(region.x + region.width, region.x + region.width + shift) - left,
+    height: region.height - GRIDLINE,
+  };
+  const rotate = { cx: x, cy: y, angle };
+  lines.forEach((text, i) => {
+    if (!text) return;
+    const offset =
+      align === 'right' ? width - widths[i] : align === 'center' ? (width - widths[i]) / 2 : 0;
+    runs.push({
+      text,
+      x: offset,
+      y: i * lineHeight + size * BASELINE,
+      width: widths[i],
+      font,
+      size,
+      color: format.color ?? input.theme.text,
+      underline: format.underline ?? false,
+      strikethrough: format.strikethrough ?? false,
+      clip,
+      rotate,
+    });
+  });
+}
+
+/**
  * Lays out the text of one row. Text that is too wide spills into empty neighbours (left-aligned
  * text to the right, right-aligned to the left) and is clipped at the first non-empty cell, unless
  * the cell wraps or clips its text. Merged cells are drawn separately (layoutMerge) and, like the
@@ -960,6 +1264,7 @@ function layoutRow(
   top: number,
   height: number,
   allMerges: readonly CellRange[],
+  slants: Slants,
   out: { runs: TextRun[]; hiddenBoundaries: Map<number, Set<number>> },
 ) {
   const { layout, display, editing } = input;
@@ -1015,12 +1320,17 @@ function layoutRow(
     }
 
     const regionLeft = layout.paneX(start, pane.scrolledX);
-    layoutText(input, out.runs, cell.align, format, font, lines, widths, {
-      x: regionLeft,
-      y: top,
-      width: regionWidth,
-      height,
-    });
+    layoutText(
+      input,
+      out.runs,
+      cell.align,
+      format,
+      font,
+      lines,
+      widths,
+      { x: regionLeft, y: top, width: regionWidth, height },
+      slants.has(`${row}:${column}`),
+    );
 
     if (end - start > 1) {
       let hidden = out.hiddenBoundaries.get(row);
