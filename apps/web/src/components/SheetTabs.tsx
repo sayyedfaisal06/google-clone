@@ -50,6 +50,12 @@ interface TabDrag {
 type Submenu = 'copy' | 'color';
 
 /**
+ * How long the pointer rests on a menu item before its submenu opens (or the open one closes), as
+ * in Sheets' menus, so passing over items on the way somewhere doesn't.
+ */
+const SUBMENU_DELAY_MS = 200;
+
+/**
  * The bar under the grid, laid out as Sheets' (GM3): Add sheet and All sheets buttons, the tabs
  * (the shown one tinted, with its name in bold blue; each with its colour as a strip, and a menu
  * button), arrows to scroll them when they don't fit, and the quick sum at the right. A tab's
@@ -88,6 +94,9 @@ export function SheetTabs({
     dragRef.current = next;
     setDragState(next);
   };
+  const hoverTimer = useRef(0);
+  const hovered = useRef<HTMLElement | null>(null);
+  useEffect(() => () => clearTimeout(hoverTimer.current), []);
   /** Enter or Escape already ended renaming; the input's blur shouldn't commit again. */
   const renameEnded = useRef(false);
   const tabs = sheets.filter((sheet) => !sheet.tab.hidden);
@@ -167,8 +176,22 @@ export function SheetTabs({
   }
 
   function openSubmenu(kind: Submenu, item: HTMLElement) {
+    clearTimeout(hoverTimer.current);
     const rect = item.getBoundingClientRect();
     setSubmenu({ kind, left: rect.right, top: rect.top - 6 });
+  }
+
+  /** The pointer moved onto a menu item: once it rests there, that item's submenu (or none). */
+  function hoverItem(item: HTMLElement | null) {
+    if (item === hovered.current) return;
+    hovered.current = item;
+    clearTimeout(hoverTimer.current);
+    if (!item) return;
+    const kind = item.dataset.submenu as Submenu | undefined;
+    hoverTimer.current = window.setTimeout(() => {
+      if (kind) openSubmenu(kind, item);
+      else setSubmenu(null);
+    }, SUBMENU_DELAY_MS);
   }
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -457,8 +480,15 @@ export function SheetTabs({
         className={styles.menu}
         data-panel="main"
         onKeyDown={handleMenuKeyDown}
+        onPointerOver={(event) => {
+          const target = event.target as HTMLElement;
+          // On the way into the open submenu, other items passed over don't count.
+          if (target.closest('[data-panel=sub]')) hoverItem(null);
+          else hoverItem(target.closest<HTMLElement>('[role=menuitem]'));
+        }}
         onToggle={(event) => {
           if (event.newState === 'closed') {
+            hoverItem(null);
             setMenuFor(null);
             setSubmenu(null);
           }
@@ -643,9 +673,6 @@ function MenuItem({
       onClick={(event) => {
         if (submenu) onOpenSubmenu?.(submenu, event.currentTarget);
         else onClick?.();
-      }}
-      onPointerEnter={(event) => {
-        if (submenu) onOpenSubmenu?.(submenu, event.currentTarget);
       }}
     >
       <span className={styles.menuLabel}>{label}</span>
