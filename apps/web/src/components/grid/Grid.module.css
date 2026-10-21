@@ -429,6 +429,10 @@
     0 2px 6px 2px rgb(60 64 67 / 0.15),
     0 1px 2px rgb(60 64 67 / 0.3);
   outline: none;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .dropdownSearch {
@@ -503,6 +507,10 @@
   margin-top: 4px;
   padding: 4px 8px 0;
   border-top: 1px solid #e1e3e1;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .dropdownEdit {

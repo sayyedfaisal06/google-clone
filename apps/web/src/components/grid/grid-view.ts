@@ -40,7 +40,7 @@ import {
 import { ContextMenu } from './context-menu.ts';
 import type { SheetChart } from './chart-data.ts';
 import { ChartLayer } from './charts.ts';
-import { DropdownList } from './dropdown-list.ts';
+import { DropdownList, DropdownSuggestions, matchingOptions } from './dropdown-list.ts';
 import styles from './Grid.module.css';
 import { FilterMenu } from './filter-menu.ts';
 import { Formula } from './formula/formula.ts';
@@ -277,6 +277,8 @@ export class GridView implements GridCommands {
   readonly #noteBox: NoteBox;
   readonly #commentCard: CommentCard;
   readonly #smartMenu: SmartChipMenu;
+  /** A dropdown's options that match what's typed into its cell. */
+  readonly #dropdownSuggestions: DropdownSuggestions;
   readonly #chipCard: ChipCard;
   #chipCardTimer = 0;
   /** The @ menu's section, when started from Insert > Smart chips (null: every section). */
@@ -330,6 +332,8 @@ export class GridView implements GridCommands {
   #suggestionsDismissed = false;
   /** The editor's text is being changed by the grid (pointing or a suggestion), not by typing. */
   #replacing = false;
+  /** The editor's text was typed (not the cell's own text, shown by Enter or F2). */
+  #typed = false;
   /** Ctrl+Shift+V was pressed: the paste that follows is values only. */
   #pasteValuesOnly = false;
   #dpr = 1;
@@ -374,6 +378,7 @@ export class GridView implements GridCommands {
     this.#noteBox = new NoteBox(elements.container, () => this.focus());
     this.#commentCard = new CommentCard(elements.container);
     this.#smartMenu = new SmartChipMenu(elements.container, elements.editor);
+    this.#dropdownSuggestions = new DropdownSuggestions(elements.container, elements.editor);
     this.#chipCard = new ChipCard(elements.container, (inside) => {
       clearTimeout(this.#chipCardTimer);
       if (!inside) this.#hideChipCardSoon();
@@ -483,6 +488,7 @@ export class GridView implements GridCommands {
     this.#noteBox.hide();
     this.#commentCard.hide();
     this.#smartMenu.destroy();
+    this.#dropdownSuggestions.destroy();
     this.#chipCard.hide();
     clearTimeout(this.#chipCardTimer);
     this.#datePicker?.remove();
@@ -1380,7 +1386,7 @@ export class GridView implements GridCommands {
    * Opens the active cell's dropdown by it: its options as chips (or text), the chosen ones ticked,
    * and a pencil to edit the dropdown in the rules panel.
    */
-  #openDropdown() {
+  #openDropdown(query?: string) {
     const model = this.#model;
     const { active } = this.#selection;
     const validation = validationAt(model, active.row, active.col);
@@ -1406,7 +1412,18 @@ export class GridView implements GridCommands {
       multiple,
       onChange: (values) => this.#apply(inputEdit(model, active, values.join(', '))),
       onEdit: this.#controller ? () => this.#controller?.editValidation(validation.id) : null,
+      query,
+      onType: (text) => {
+        this.focus();
+        this.#beginEdit('enter', undefined, text);
+      },
     });
+  }
+
+  /** Whether a cell's dropdown takes several options (it's edited in its list, not as text). */
+  #multiSelectAt(cell: CellPosition): boolean {
+    const rule = validationAt(this.#model, cell.row, cell.col)?.rule;
+    return isDropdown(rule) && (rule.multiple ?? false) && (rule.style ?? 'chip') === 'chip';
   }
 
   /** A checkbox or dropdown arrow under a point (in a cell with data validation), if any. */
@@ -2844,6 +2861,24 @@ export class GridView implements GridCommands {
   #onEditingKey(event: KeyboardEvent) {
     const { key, shiftKey } = event;
     const plain = !event.altKey && !event.ctrlKey && !event.metaKey;
+    if (this.#dropdownSuggestions.isOpen && plain) {
+      // The dropdown's options take ↑/↓, ←/→ move the caret, Escape hides them, and Enter or Tab
+      // puts the highlighted one in the cell (or, with none highlighted, what's typed).
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault();
+        this.#dropdownSuggestions.move(key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (key === 'ArrowLeft' || key === 'ArrowRight') return;
+      if (key === 'Escape') {
+        event.preventDefault();
+        this.#suggestionsDismissed = true;
+        this.#dropdownSuggestions.hide();
+        return;
+      }
+      const picked = this.#dropdownSuggestions.selected;
+      if ((key === 'Enter' || key === 'Tab') && picked !== null) this.#editor.setText(picked);
+    }
     if (this.#smartMenu.isOpen && plain) {
       // The smart chips menu takes the arrows, Enter/Tab (insert) and Escape (hide).
       if (key === 'ArrowDown' || key === 'ArrowUp') {
@@ -3273,6 +3308,13 @@ export class GridView implements GridCommands {
       event.preventDefault();
       return;
     }
+    // A dropdown that takes several options opens its list instead, searching for what's typed
+    // (as in Sheets).
+    if (this.#multiSelectAt(this.#selection.active)) {
+      event.preventDefault();
+      this.#openDropdown(event.data ?? '');
+      return;
+    }
     // The editor is empty while idle, so the typed text replaces the cell.
     this.#beginEdit('enter');
   };
@@ -3280,6 +3322,11 @@ export class GridView implements GridCommands {
   /** Starts editing the active cell; `barText` when it's being typed in the formula bar. */
   #beginEdit(mode: 'enter' | 'edit', barText?: string, text?: string) {
     const cell = this.#selection.active;
+    if (barText === undefined && text === undefined && this.#multiSelectAt(cell)) {
+      this.#openDropdown();
+      return;
+    }
+    this.#typed = mode === 'enter';
     this.#scrollIntoView(cell);
     const model = this.#model;
     const editor = this.#editor;
@@ -3313,6 +3360,7 @@ export class GridView implements GridCommands {
       this.#pointed = null;
       this.#keyPoint = null;
       this.#suggestionsDismissed = false;
+      this.#typed = true;
     }
     this.#placeEditor(this.#layout());
     this.#updateFormulaAssist();
@@ -3341,6 +3389,7 @@ export class GridView implements GridCommands {
     );
     this.#editor.fit((width) => layout.colX(layout.columnAt(x + width - 1) + 1) - x);
     this.#suggestions.position();
+    this.#dropdownSuggestions.position();
     this.#hint.position();
   }
 
@@ -3426,6 +3475,7 @@ export class GridView implements GridCommands {
     this.#suggestionsDismissed = false;
     this.#suggestions.hide();
     this.#smartMenu.hide();
+    this.#dropdownSuggestions.hide();
     this.#chipSection = null;
     this.#controller?.refresh();
   }
@@ -3483,6 +3533,13 @@ export class GridView implements GridCommands {
     const editor = this.#editor;
     const caret = editor.caret;
     const editing = editor.mode !== 'idle' && caret !== null;
+    if (editing && this.#suggestDropdown()) {
+      this.#suggestions.hide();
+      this.#smartMenu.hide();
+      this.#hint.hide();
+      return;
+    }
+    this.#dropdownSuggestions.hide();
     // @ at the start of a cell opens the smart chips menu, as in Sheets.
     if (editing && editor.text.startsWith('@') && !this.#suggestionsDismissed) {
       this.#suggestions.hide();
@@ -3503,6 +3560,50 @@ export class GridView implements GridCommands {
     const help = call && FUNCTION_HELP[call.name];
     if (call && help) this.#hint.show(call.name, help, call.argument);
     else this.#hint.hide();
+  }
+
+  /**
+   * In a dropdown's cell, shows its options that match the text as it's typed (as Sheets suggests
+   * them); returns whether any show.
+   */
+  #suggestDropdown(): boolean {
+    const cell = this.#editor.cell;
+    if (!cell || this.#suggestionsDismissed) return false;
+    const model = this.#model;
+    const validation = validationAt(model, cell.row, cell.col);
+    const rule = validation?.rule;
+    if (!validation || !isDropdown(rule) || this.#multiSelectAt(cell)) return false;
+    const options = dropdownOptions(model, rule).map((value) => {
+      const colors = chipColors(rule.colors?.[value]);
+      return { value, fill: colors.fill, color: colors.text };
+    });
+    const text = this.#editor.text;
+    const shown = matchingOptions(options, text, this.#typed);
+    if (shown.length === 0) return false;
+    this.#dropdownSuggestions.show({
+      options: shown,
+      query: this.#typed ? text : '',
+      chips: (rule.style ?? 'chip') === 'chip',
+      chosen: chosenValues(rule, model.getValue(cell.row, cell.col))[0] ?? null,
+      // One that rejects other input starts on the option already in the cell, or the first.
+      highlight: validation.reject
+        ? Math.max(
+            0,
+            shown.findIndex((o) => o.value.toLowerCase() === text.trim().toLowerCase()),
+          )
+        : -1,
+      pick: (value) => {
+        this.#editor.setText(value);
+        this.#commitEdit();
+      },
+      onEdit: this.#controller
+        ? () => {
+            this.#commitEdit();
+            this.#controller?.editValidation(validation.id);
+          }
+        : null,
+    });
+    return true;
   }
 
   #rangeNames(): string[] {
