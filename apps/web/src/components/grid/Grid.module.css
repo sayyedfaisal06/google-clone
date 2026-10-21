@@ -776,3 +776,151 @@
     background: var(--color-bg-muted);
   }
 }
+
+/* The @ menu: smart chips to insert, in sections (people, files, dates, dropdowns, ratings). */
+.smartChips {
+  position: absolute;
+  z-index: 6;
+  width: 300px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.smartChipsSection {
+  padding: 8px 16px 4px;
+  color: #444746;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.smartChipsOption {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 0 16px;
+  cursor: pointer;
+
+  &[aria-selected='true'] {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.smartChipsIcon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  color: #444746;
+
+  &[data-avatar] {
+    border-radius: 50%;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 500;
+  }
+}
+
+.smartChipsLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.smartChipsDetail {
+  color: #444746;
+  font-size: 12px;
+}
+
+/* A smart chip's card, by the chip when it's pointed at (a person, or a file to open). */
+.chipCard {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.chipCardAvatar {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 500;
+
+  &[data-file] {
+    border-radius: 8px;
+    background: #e6f4ea;
+    color: #0f9d58;
+  }
+}
+
+.chipCardText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+
+  & > span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+.chipCardTitle {
+  font-weight: 500;
+}
+
+.chipCardDetail {
+  color: #444746;
+  font-size: 12px;
+}
+
+.chipCardButton {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--color-accent);
+  color: #fff;
+  font: 500 14px var(--font-ui);
+}
+
+/* The native date picker opened by a date chip, over its cell. */
+.datePicker {
+  position: absolute;
+  z-index: 6;
+  opacity: 0;
+  pointer-events: none;
+}

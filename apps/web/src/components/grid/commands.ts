@@ -107,12 +107,16 @@ export class EditBuilder {
  * 12%, a date) applies unless the cell already has a number format; its other formatting stays.
  */
 export function inputEdit(model: SheetModel, cell: CellPosition, text: string): Edit | null {
-  const current = model.formatAt(cell.row, cell.col);
+  const before = model.formatAt(cell.row, cell.col);
+  // Typing over a smart chip makes the cell what was typed (as in Sheets).
+  const current = before?.chip ? compactFormat({ ...before, chip: undefined }) : before;
   const parsed = parseInput(text, current);
   const builder = new EditBuilder(model);
   builder.setInput(cell.row, cell.col, parsed.value);
   if (parsed.format && (!current?.type || current.type === 'general')) {
     builder.setFormat(cell.row, cell.col, { ...current, ...parsed.format });
+  } else if (current !== before) {
+    builder.setFormat(cell.row, cell.col, current);
   }
   return builder.build({ range: rangeOf(cell) });
 }

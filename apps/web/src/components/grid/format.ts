@@ -21,6 +21,20 @@ export type VerticalAlignment = 'top' | 'middle' | 'bottom';
  */
 export type TextRotation = number | 'vertical';
 
+/**
+ * A smart chip (Insert > Smart chips, or typing @, in Sheets). The cell holds its value: a
+ * person's name, a file's title, a date, or a rating from 0 to 5.
+ */
+export type SmartChip =
+  /** One of this app's people (guests), by id. */
+  | { kind: 'person'; id: string; name: string }
+  /** Another spreadsheet here, by id. */
+  | { kind: 'file'; id: string; title: string }
+  /** The cell's date, shown as a chip (click to pick another). */
+  | { kind: 'date' }
+  /** The cell's number, shown as five stars. */
+  | { kind: 'rating' };
+
 /** What text too wide for its cell does: spill into empty neighbours, wrap onto more lines, or clip. */
 export type WrapMode = 'overflow' | 'wrap' | 'clip';
 /** Border line styles, as in Sheets: thin/medium/thick are solid lines 1, 2 and 3px wide. */
@@ -67,6 +81,8 @@ export interface CellFormat {
   wrap?: WrapMode;
   /** Absent: horizontal. */
   rotation?: TextRotation;
+  /** The cell's value is shown as this smart chip. */
+  chip?: SmartChip;
   borders?: CellBorders;
 }
 

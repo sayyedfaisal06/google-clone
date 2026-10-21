@@ -49,8 +49,15 @@ import type { Value } from './formula/values.ts';
 import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
 import { formatAddress } from './address.ts';
-import type { EditEnd, FormulaSession, GridCommands, GridController } from './controller.ts';
-import type { Border, CellFormat, FormatType } from './format.ts';
+import type {
+  EditEnd,
+  FormulaSession,
+  GridCommands,
+  GridController,
+  SmartChipSection,
+} from './controller.ts';
+import { dateToSerial, serialToDate } from './format.ts';
+import type { Border, CellFormat, FormatType, SmartChip } from './format.ts';
 import {
   formulaReferences,
   functionSuggestions,
@@ -80,7 +87,10 @@ import type { Direction, NavContext } from './navigation.ts';
 import { cellCorner, SelectionOverlays } from './overlays.ts';
 import type { OverlayReference } from './overlays.ts';
 import { NoteBox } from './note-box.ts';
-import { currentUser } from '../../lib/user.ts';
+import { colorIndex, currentUser, initials, PERSON_COLORS } from '../../lib/user.ts';
+import { ChipCard } from './chip-card.ts';
+import { SmartChipMenu } from './smart-chip-menu.ts';
+import type { SmartChipItem } from './smart-chip-menu.ts';
 import { CommentCard } from './comment-card.ts';
 import type { CommentChange } from './comments.ts';
 import {
@@ -90,8 +100,10 @@ import {
   FILTER_BUTTON_INSET,
   HIDDEN_MARKER,
   paintGrid,
+  ratingStars,
+  smartChipBox,
 } from './render.ts';
-import type { CellMarks } from './render.ts';
+import type { CellMarks, CellSmartChip } from './render.ts';
 import {
   addRange,
   cellAddress,
@@ -121,6 +133,7 @@ import {
   isValid,
   validationAt,
 } from './validation.ts';
+import { DROPDOWN_PRESETS } from './validation.ts';
 import type { DropdownRule } from './validation.ts';
 import type { Validation } from './validation.ts';
 import { cellFont, textLines, textWidth } from './text.ts';
@@ -263,6 +276,15 @@ export class GridView implements GridCommands {
   readonly #filterMenu: FilterMenu;
   readonly #noteBox: NoteBox;
   readonly #commentCard: CommentCard;
+  readonly #smartMenu: SmartChipMenu;
+  readonly #chipCard: ChipCard;
+  #chipCardTimer = 0;
+  /** The @ menu's section, when started from Insert > Smart chips (null: every section). */
+  #chipSection: SmartChipSection | null = null;
+  /** The other spreadsheets, for file chips (loaded when first needed). */
+  #chipFiles: { id: string; title: string }[] | null = null;
+  #chipFilesLoading = false;
+  #datePicker: HTMLInputElement | null = null;
   /** Formats picked up by paint format, for the next range selected with the pointer. */
   #paint: (CellFormat | undefined)[][] | null = null;
   /** The cell (`row:col`) a comment is being started on (Insert > Comment), to open the card. */
@@ -349,6 +371,11 @@ export class GridView implements GridCommands {
     this.#filterMenu = new FilterMenu(elements.container, () => this.focus());
     this.#noteBox = new NoteBox(elements.container, () => this.focus());
     this.#commentCard = new CommentCard(elements.container);
+    this.#smartMenu = new SmartChipMenu(elements.container, elements.editor);
+    this.#chipCard = new ChipCard(elements.container, (inside) => {
+      clearTimeout(this.#chipCardTimer);
+      if (!inside) this.#hideChipCardSoon();
+    });
     this.#charts = new ChartLayer(elements.container, {
       select: (id) => {
         this.#selectedChart = id;
@@ -452,6 +479,10 @@ export class GridView implements GridCommands {
     this.#filterMenu.close(false);
     this.#noteBox.hide();
     this.#commentCard.hide();
+    this.#smartMenu.destroy();
+    this.#chipCard.hide();
+    clearTimeout(this.#chipCardTimer);
+    this.#datePicker?.remove();
     this.#charts.destroy();
     this.#dropdown.close(false);
     clearTimeout(this.#toastTimer);
@@ -827,6 +858,281 @@ export class GridView implements GridCommands {
     this.focus();
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Smart chips: the @ menu, people, files, dates and ratings in cells
+
+  /** A cell's smart chip as drawn: people, files and dates when the cell has a value. */
+  #smartChipAt(row: number, col: number): CellSmartChip | null {
+    const model = this.#model;
+    const chip = model.formatAt(row, col)?.chip;
+    if (!chip) return null;
+    if (chip.kind === 'rating') {
+      const value = model.getValue(row, col);
+      const stars = typeof value === 'number' ? Math.round(value) : 0;
+      return { kind: 'rating', value: Math.max(0, Math.min(5, stars)) };
+    }
+    const text = model.getDisplay(row, col)?.text;
+    if (!text) return null;
+    if (chip.kind === 'person') {
+      const color = PERSON_COLORS[colorIndex(chip.id)];
+      return { kind: 'person', text, initials: initials(chip.name), color };
+    }
+    return { kind: chip.kind, text };
+  }
+
+  /**
+   * Insert > Smart chips: starts the active cell with @, which opens the smart chips menu (at a
+   * section, if given), as typing @ does.
+   */
+  startSmartChip(section: SmartChipSection | null) {
+    this.#commitEdit();
+    this.#chipSection = section;
+    this.#beginEdit('enter', undefined, '@');
+    this.focus();
+  }
+
+  /** What the @ menu offers for what's typed after the @, in Sheets' sections. */
+  #smartChipItems(query: string): SmartChipItem[] {
+    const cell = this.#editor.cell;
+    if (!cell) return [];
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (label: string) => words.every((word) => label.toLowerCase().includes(word));
+    const section = this.#chipSection;
+    const wanted = (name: SmartChipSection) => section === null || section === name;
+    const sources = this.#controller?.chipSources;
+    const items: SmartChipItem[] = [];
+    const add = (item: SmartChipItem) => {
+      if (matches(item.label)) items.push(item);
+    };
+    const chip = (value: CellInput, smart: SmartChip) => () => this.#insertChip(cell, smart, value);
+
+    if (wanted('People')) {
+      const me = currentUser().id;
+      for (const person of (sources?.people() ?? []).filter((p) => matches(p.name)).slice(0, 6)) {
+        add({
+          section: 'People',
+          label: person.name,
+          detail: person.id === me ? 'You' : undefined,
+          avatar: { initials: initials(person.name), color: PERSON_COLORS[colorIndex(person.id)] },
+          pick: chip(person.name, { kind: 'person', id: person.id, name: person.name }),
+        });
+      }
+    }
+    if (wanted('Files')) {
+      if (!this.#chipFiles && !this.#chipFilesLoading && sources) {
+        this.#chipFilesLoading = true;
+        sources
+          .files()
+          .then((files) => {
+            this.#chipFiles = files;
+            if (this.#editor.mode !== 'idle') this.#updateSuggestions();
+          })
+          .catch(() => {})
+          .finally(() => {
+            this.#chipFilesLoading = false;
+          });
+      }
+      for (const file of (this.#chipFiles ?? []).filter((f) => matches(f.title)).slice(0, 6)) {
+        add({
+          section: 'Files',
+          label: file.title,
+          icon: 'table_view',
+          pick: chip(file.title, { kind: 'file', id: file.id, title: file.title }),
+        });
+      }
+    }
+    if (wanted('Dates')) {
+      const day = (offset: number) => {
+        const date = new Date();
+        date.setDate(date.getDate() + offset);
+        return dateToSerial(date.getFullYear(), date.getMonth() + 1, date.getDate());
+      };
+      for (const [label, offset] of [
+        ['Today', 0],
+        ['Tomorrow', 1],
+        ['Yesterday', -1],
+      ] as const) {
+        add({ section: 'Dates', label, icon: 'event', pick: chip(day(offset), { kind: 'date' }) });
+      }
+      add({
+        section: 'Dates',
+        label: 'Date picker',
+        icon: 'calendar_today',
+        pick: () => {
+          this.#endEditor();
+          this.#openDatePicker(cell);
+        },
+      });
+    }
+    if (wanted('Dropdowns')) {
+      add({
+        section: 'Dropdowns',
+        label: 'Dropdown',
+        icon: 'arrow_drop_down',
+        pick: () => {
+          this.#endEditor();
+          this.#controller?.insertDropdown();
+        },
+      });
+      for (const preset of DROPDOWN_PRESETS) {
+        add({
+          section: 'Dropdowns',
+          label: preset.name,
+          icon: 'arrow_drop_down',
+          pick: () => {
+            this.#endEditor();
+            this.#controller?.insertDropdown(preset.options);
+          },
+        });
+      }
+    }
+    if (wanted('Ratings')) {
+      add({ section: 'Ratings', label: 'Rating', icon: 'star', pick: chip(0, { kind: 'rating' }) });
+    }
+    return items;
+  }
+
+  /** Ends editing and makes the cell a smart chip with this value. */
+  #insertChip(cell: CellPosition, chip: SmartChip, value: CellInput) {
+    this.#endEditor();
+    const model = this.#model;
+    const current = model.formatAt(cell.row, cell.col);
+    const builder = new EditBuilder(model);
+    builder.setInput(cell.row, cell.col, value);
+    builder.setFormat(cell.row, cell.col, {
+      ...current,
+      ...(chip.kind === 'date' ? { type: 'date' as const } : {}),
+      chip,
+    });
+    this.#apply(builder.build({ range: rangeOf(cell) }));
+    this.#updateLabel();
+    this.focus();
+  }
+
+  /** Clicking a rating's star: that many stars, or none if it already had that many. */
+  #setRating(cell: CellPosition, stars: number) {
+    const value = this.#model.getValue(cell.row, cell.col);
+    const builder = new EditBuilder(this.#model);
+    builder.setInput(cell.row, cell.col, value === stars ? 0 : stars);
+    this.#apply(builder.build({ range: rangeOf(cell) }));
+  }
+
+  /** Clicking a smart chip: a date opens the date picker; a person or file shows its card. */
+  #openChip(cell: CellPosition) {
+    const chip = this.#model.formatAt(cell.row, cell.col)?.chip;
+    if (chip?.kind === 'date') this.#openDatePicker(cell);
+    else this.#showChipCard(cell);
+  }
+
+  /** The browser's date picker over a cell, to make it a date chip (or change its date). */
+  #openDatePicker(cell: CellPosition) {
+    this.#datePicker?.remove();
+    const model = this.#model;
+    const input = document.createElement('input');
+    input.type = 'date';
+    input.className = styles.datePicker;
+    input.setAttribute('aria-label', `Date for ${cellAddress(cell)}`);
+    const value = model.getValue(cell.row, cell.col);
+    if (typeof value === 'number') input.value = serialToDate(value).toISOString().slice(0, 10);
+    const layout = this.#layout();
+    const zoom = this.#zoom;
+    input.style.left = `${layout.colX(cell.col) * zoom}px`;
+    input.style.top = `${layout.rowY(cell.row + 1) * zoom}px`;
+    // Once: removing the focused input blurs it, and Chrome won't remove it again from there.
+    const listeners = new AbortController();
+    const done = () => {
+      listeners.abort();
+      input.remove();
+      if (this.#datePicker === input) this.#datePicker = null;
+    };
+    const { signal } = listeners;
+    input.addEventListener(
+      'change',
+      () => {
+        const [year, month, day] = input.value.split('-').map(Number);
+        done();
+        if (year) this.#insertChip(cell, { kind: 'date' }, dateToSerial(year, month, day));
+      },
+      { signal },
+    );
+    input.addEventListener('blur', done, { signal });
+    this.#elements.container.append(input);
+    this.#datePicker = input;
+    input.focus();
+    try {
+      input.showPicker();
+    } catch {
+      // Not allowed here (e.g. no user gesture): the input still takes a typed date.
+    }
+  }
+
+  /** Shows a person or file chip's card while the pointer is over the chip. */
+  #showChipCardAt(point: Point) {
+    const control = this.#cellControlAt(this.#layout(), point);
+    if (control?.kind === 'chip') {
+      const chip = this.#model.formatAt(control.cell.row, control.cell.col)?.chip;
+      if (chip?.kind === 'person' || chip?.kind === 'file') {
+        clearTimeout(this.#chipCardTimer);
+        this.#showChipCard(control.cell);
+        return;
+      }
+    }
+    if (this.#chipCard.key) this.#hideChipCardSoon();
+  }
+
+  #hideChipCardSoon() {
+    clearTimeout(this.#chipCardTimer);
+    this.#chipCardTimer = window.setTimeout(() => this.#chipCard.hide(), 300);
+  }
+
+  #showChipCard(cell: CellPosition) {
+    const model = this.#model;
+    const chip = model.formatAt(cell.row, cell.col)?.chip;
+    const smart = this.#smartChipAt(cell.row, cell.col);
+    if (
+      !chip ||
+      !smart ||
+      smart.kind === 'rating' ||
+      (chip.kind !== 'person' && chip.kind !== 'file')
+    ) {
+      return;
+    }
+    const layout = this.#layout();
+    const left = layout.colX(cell.col);
+    const top = layout.rowY(cell.row);
+    const box = smartChipBox(
+      smart,
+      {
+        x: left,
+        y: top,
+        width: layout.colX(cell.col + 1) - left - 1,
+        height: layout.rowY(cell.row + 1) - top - 1,
+      },
+      this.#style(cell.row, cell.col),
+      this.#theme.fontFamily,
+    );
+    const zoom = this.#zoom;
+    const key = `${cell.row}:${cell.col}:${JSON.stringify(chip)}`;
+    const sources = this.#controller?.chipSources;
+    this.#chipCard.show(
+      key,
+      chip.kind === 'person'
+        ? {
+            title: chip.name,
+            detail: chip.id === currentUser().id ? 'You' : 'Guest',
+            avatar: { initials: initials(chip.name), color: PERSON_COLORS[colorIndex(chip.id)] },
+          }
+        : {
+            title: chip.title,
+            detail: 'Spreadsheet',
+            avatar: 'file',
+            action: sources ? { label: 'Open', run: () => sources.openFile(chip.id) } : undefined,
+          },
+      box.x * zoom,
+      (box.y + box.height + 4) * zoom,
+    );
+  }
+
   /** Insert > Comment (Ctrl+Alt+M): opens the active cell's comments, to write one. */
   insertComment() {
     const { active } = this.#selection;
@@ -1062,11 +1368,16 @@ export class GridView implements GridCommands {
   #cellControlAt(
     layout: GridLayout,
     point: Point,
-  ): { kind: 'checkbox' | 'dropdown'; cell: CellPosition } | null {
+  ): {
+    kind: 'checkbox' | 'dropdown' | 'chip' | 'rating';
+    cell: CellPosition;
+    star?: number;
+  } | null {
     const hit = layout.hitTest(point.x, point.y);
     if (hit.area !== 'cell') return null;
     const rule = validationAt(this.#model, hit.row, hit.col)?.rule;
-    if (!rule || rule.kind === 'condition') return null;
+    const smart = this.#smartChipAt(hit.row, hit.col);
+    if (!smart && (!rule || rule.kind === 'condition')) return null;
     const cell = { row: hit.row, col: hit.col };
     const left = layout.colX(hit.col);
     const top = layout.rowY(hit.row);
@@ -1080,6 +1391,15 @@ export class GridView implements GridCommands {
     const inside = (b: { x: number; y: number; width: number; height: number }) =>
       point.x >= b.x && point.x <= b.x + b.width && point.y >= b.y && point.y <= b.y + b.height;
     const format = this.#style(hit.row, hit.col);
+    if (smart?.kind === 'rating') {
+      const star = ratingStars(box, format).findIndex(inside);
+      return star === -1 ? null : { kind: 'rating', cell, star };
+    }
+    if (smart) {
+      const chip = smartChipBox(smart, box, format, this.#theme.fontFamily);
+      return inside(chip) ? { kind: 'chip', cell } : null;
+    }
+    if (!rule || rule.kind === 'condition') return null;
     if (rule.kind === 'checkbox') {
       return inside(checkboxBox(box, format)) ? { kind: 'checkbox', cell } : null;
     }
@@ -1381,10 +1701,11 @@ export class GridView implements GridCommands {
   }
 
   /**
-   * What a cell shows; a checkbox, or a dropdown shown as chips, shows no text (they're drawn
-   * instead, see #marks).
+   * What a cell shows; a checkbox, a dropdown shown as chips, or a smart chip shows no text (they're
+   * drawn instead, see #marks).
    */
   #display = (row: number, col: number) => {
+    if (this.#smartChipAt(row, col)) return { text: '', align: 'left' as const };
     const rule = validationAt(this.#model, row, col)?.rule;
     if (rule?.kind === 'checkbox' || (isDropdown(rule) && (rule.style ?? 'chip') === 'chip')) {
       return { text: '', align: 'center' as const };
@@ -1406,6 +1727,11 @@ export class GridView implements GridCommands {
       return found;
     };
     for (const [row, col] of model.notesIn(range)) mark(row, col).note = true;
+    for (const [row, col, format] of model.formatsIn(range)) {
+      if (!format.chip) continue;
+      const chip = this.#smartChipAt(row, col);
+      if (chip) mark(row, col).smartChip = chip;
+    }
     for (const [row, col, thread] of model.commentsIn(range)) {
       if (!thread.resolved) mark(row, col).comment = true;
     }
@@ -1745,7 +2071,9 @@ export class GridView implements GridCommands {
     if (control && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
       this.#selectCell(control.cell, false);
       if (control.kind === 'checkbox') this.#toggleCheckboxes();
-      else this.#openDropdown();
+      else if (control.kind === 'dropdown') this.#openDropdown();
+      else if (control.kind === 'rating') this.#setRating(control.cell, (control.star ?? 0) + 1);
+      else this.#openChip(control.cell);
       return;
     }
     const resize = this.#resizeTarget(layout, point);
@@ -1890,6 +2218,7 @@ export class GridView implements GridCommands {
       if (event.pointerType === 'mouse' && this.#elements.scroller.contains(event.target as Node)) {
         this.#updateCursor(point);
         this.#showNoteAt(point);
+        this.#showChipCardAt(point);
       }
       return;
     }
@@ -2449,6 +2778,25 @@ export class GridView implements GridCommands {
   #onEditingKey(event: KeyboardEvent) {
     const { key, shiftKey } = event;
     const plain = !event.altKey && !event.ctrlKey && !event.metaKey;
+    if (this.#smartMenu.isOpen && plain) {
+      // The smart chips menu takes the arrows, Enter/Tab (insert) and Escape (hide).
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault();
+        this.#smartMenu.move(key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if ((key === 'Enter' || key === 'Tab') && !shiftKey) {
+        event.preventDefault();
+        this.#smartMenu.pick();
+        return;
+      }
+      if (key === 'Escape') {
+        event.preventDefault();
+        this.#suggestionsDismissed = true;
+        this.#smartMenu.hide();
+        return;
+      }
+    }
     if (this.#suggestions.isOpen && plain) {
       // The function suggestions take the arrows, Enter/Tab (pick) and Escape (hide).
       if (key === 'ArrowDown' || key === 'ArrowUp') {
@@ -3011,6 +3359,8 @@ export class GridView implements GridCommands {
     this.#hint.hide();
     this.#suggestionsDismissed = false;
     this.#suggestions.hide();
+    this.#smartMenu.hide();
+    this.#chipSection = null;
     this.#controller?.refresh();
   }
 
@@ -3067,6 +3417,16 @@ export class GridView implements GridCommands {
     const editor = this.#editor;
     const caret = editor.caret;
     const editing = editor.mode !== 'idle' && caret !== null;
+    // @ at the start of a cell opens the smart chips menu, as in Sheets.
+    if (editing && editor.text.startsWith('@') && !this.#suggestionsDismissed) {
+      this.#suggestions.hide();
+      this.#hint.hide();
+      const items = this.#smartChipItems(editor.text.slice(1));
+      if (items.length > 0) this.#smartMenu.show(items);
+      else this.#smartMenu.hide();
+      return;
+    }
+    this.#smartMenu.hide();
     const found =
       editing && !this.#suggestionsDismissed
         ? functionSuggestions(editor.text, caret, this.#rangeNames())

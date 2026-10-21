@@ -39,6 +39,19 @@ export interface CollaboratorSelection extends SheetSelection {
   color: string;
 }
 
+/** Where smart chips find people and files, and how a file chip opens its spreadsheet. */
+export interface ChipSources {
+  /** People to mention: you, and others with the spreadsheet open or who commented. */
+  people(): { id: string; name: string }[];
+  /** The other spreadsheets. */
+  files(): Promise<{ id: string; title: string }[]>;
+  /** Opens a file chip's spreadsheet (in a new tab, as Sheets does). */
+  openFile(id: string): void;
+}
+
+/** The sections of the smart chips (@) menu, as Sheets names them. */
+export type SmartChipSection = 'People' | 'Files' | 'Dates' | 'Dropdowns' | 'Ratings';
+
 /** Side panels that can be open next to the grid. */
 export type Panel =
   | 'conditional-formatting'
@@ -116,6 +129,8 @@ export interface GridCommands {
   editNote(): void;
   deleteNote(): void;
   insertComment(): void;
+  /** Insert > Smart chips: starts a smart chip in the active cell (the @ menu, at a section). */
+  startSmartChip(section: SmartChipSection | null): void;
   paintFormat(): void;
   insertFunction(name: string): void;
   /** Freezes the first `rows` rows and `columns` columns. */
@@ -188,6 +203,7 @@ export class GridController {
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
   #collaborators: readonly CollaboratorSelection[] = [];
+  #chipSources: ChipSources | null = null;
   readonly #listeners = new Set<() => void>();
 
   constructor(workbook: Workbook) {
@@ -313,6 +329,20 @@ export class GridController {
   /** Insert > Comment: opens the active cell's comments to write one. */
   insertComment() {
     this.#grid?.insertComment();
+  }
+
+  /** Where smart chips find people and files (set by the page). */
+  get chipSources(): ChipSources | null {
+    return this.#chipSources;
+  }
+
+  setChipSources(sources: ChipSources | null) {
+    this.#chipSources = sources;
+  }
+
+  /** Insert > Smart chips: the @ menu in the active cell, at a section (or all of them). */
+  startSmartChip(section: SmartChipSection | null = null) {
+    this.#grid?.startSmartChip(section);
   }
 
   paintFormat() {

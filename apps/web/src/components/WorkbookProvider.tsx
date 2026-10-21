@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 
+import { listSpreadsheets } from '../lib/spreadsheets.ts';
 import type { SyncClient } from '../lib/sync.ts';
 import { currentUser, subscribeUser } from '../lib/user.ts';
 import { GridController } from './grid/controller.ts';
@@ -19,7 +20,32 @@ export function WorkbookProvider({ sync, children }: { sync: SyncClient; childre
   }));
 
   useEffect(() => {
-    const { controller } = value;
+    const { controller, workbook } = value;
+    // Smart chips mention people (you, those here now, and those who commented) and link files.
+    controller.setChipSources({
+      people() {
+        const people = new Map<string, string>();
+        const me = currentUser();
+        people.set(me.id, me.name);
+        for (const { user } of sync.getState().collaborators) people.set(user.id, user.name);
+        for (const sheet of workbook.sheets) {
+          const all = { top: 0, bottom: sheet.rowCount - 1, left: 0, right: sheet.columnCount - 1 };
+          for (const [, , thread] of sheet.commentsIn(all)) {
+            for (const message of thread.messages) people.set(message.authorId, message.authorName);
+          }
+        }
+        return [...people].map(([id, name]) => ({ id, name }));
+      },
+      async files() {
+        const all = await listSpreadsheets();
+        return all
+          .filter((spreadsheet) => spreadsheet.id !== sync.spreadsheetId)
+          .map(({ id, title }) => ({ id, title }));
+      },
+      openFile(id) {
+        window.open(`/spreadsheets/d/${encodeURIComponent(id)}/edit`, '_blank');
+      },
+    });
     sync.start();
     const unsubscribeController = controller.subscribe(() =>
       sync.setSelection(controller.selection()),
@@ -39,6 +65,7 @@ export function WorkbookProvider({ sync, children }: { sync: SyncClient; childre
       unsubscribeController();
       unsubscribeSync();
       unsubscribeUser();
+      controller.setChipSources(null);
       sync.stop();
     };
   }, [sync, value]);

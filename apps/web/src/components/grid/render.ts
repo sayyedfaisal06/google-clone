@@ -6,6 +6,8 @@ import {
   HEADER_WIDTH,
   MAX_SPILL_COLUMNS,
 } from './constants.ts';
+import { iconPath } from '../icon-paths.ts';
+import type { IconName } from '../icon-paths.ts';
 import type { Alignment, Border, CellFormat, TextRotation } from './format.ts';
 import { columnLabel } from './labels.ts';
 import type { GridLayout, Pane } from './layout.ts';
@@ -45,6 +47,12 @@ export interface CellChip {
   color: string;
 }
 
+/** A smart chip as its cell shows it (see SmartChip): its text and what goes before it. */
+export type CellSmartChip =
+  | { kind: 'person'; text: string; initials: string; color: string }
+  | { kind: 'file' | 'date'; text: string }
+  | { kind: 'rating'; value: number };
+
 /** What a cell shows besides its text: corner marks, a dropdown arrow or chips, a checkbox. */
 export interface CellMarks {
   /** Has a note: a black corner, top right. */
@@ -59,6 +67,8 @@ export interface CellMarks {
   chips?: readonly CellChip[];
   /** Is a checkbox: whether it's ticked. */
   checkbox?: boolean;
+  /** Shows its value as a smart chip (instead of its text). */
+  smartChip?: CellSmartChip;
 }
 
 interface Box {
@@ -131,6 +141,114 @@ export function chipBoxes(
     x += width + CHIP_GAP;
     return box;
   });
+}
+
+const SMART_CHIP_FILL = '#e8eaed';
+const SMART_CHIP_TEXT = '#1f1f1f';
+const STAR_FILLED = '#444746';
+const STAR_EMPTY = '#747775';
+
+/** A person, file or date chip's box (with room for an avatar or icon) and where its text goes. */
+export function smartChipBox(
+  chip: Exclude<CellSmartChip, { kind: 'rating' }>,
+  cell: Box,
+  format: CellFormat | undefined,
+  fontFamily: string,
+): Box & { textX: number; icon: number } {
+  const size = fontSizeOf(format);
+  const height = Math.round(size * 1.3);
+  const icon = chip.kind === 'date' ? 0 : height - 4;
+  const text = textWidth(
+    chip.text,
+    cellFont({ ...format, bold: false, italic: false }, fontFamily),
+  );
+  const x = cell.x + CELL_PADDING.left;
+  const textX = x + (icon ? 2 + icon + 4 : CHIP_PADDING);
+  return {
+    x,
+    y: alignedTop(cell, height, format),
+    width: textX - x + text + CHIP_PADDING,
+    height,
+    textX,
+    icon,
+  };
+}
+
+/** A rating's five stars (Sheets' 16px icons, larger with the font), from the cell's left. */
+export function ratingStars(cell: Box, format: CellFormat | undefined): Box[] {
+  const size = Math.round((16 * fontSizeOf(format)) / CELL_FONT_SIZE);
+  const y = alignedTop(cell, size, format);
+  return Array.from({ length: 5 }, (_, i) => ({
+    x: cell.x + CELL_PADDING.left + i * (size + 2),
+    y,
+    width: size,
+    height: size,
+  }));
+}
+
+const iconPaths = new Map<IconName, Path2D>();
+/** A Material Symbols icon filled into a box (its paths are drawn for 0 -960 960 960). */
+function paintIcon(ctx: CanvasRenderingContext2D, name: IconName, box: Box, color: string) {
+  let path = iconPaths.get(name);
+  if (!path) {
+    path = new Path2D(iconPath(name));
+    iconPaths.set(name, path);
+  }
+  ctx.save();
+  ctx.translate(box.x, box.y + box.height);
+  ctx.scale(box.width / 960, box.height / 960);
+  ctx.fillStyle = color;
+  ctx.fill(path);
+  ctx.restore();
+}
+
+/** A smart chip: a grey chip with an avatar (people), a file icon (files) or just text (dates). */
+function paintSmartChip(
+  ctx: CanvasRenderingContext2D,
+  chip: CellSmartChip,
+  cell: Box,
+  format: CellFormat | undefined,
+  fontFamily: string,
+) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(cell.x, cell.y, cell.width, cell.height);
+  ctx.clip();
+  if (chip.kind === 'rating') {
+    ratingStars(cell, format).forEach((star, i) => {
+      const filled = i < chip.value;
+      paintIcon(ctx, filled ? 'star_filled' : 'star', star, filled ? STAR_FILLED : STAR_EMPTY);
+    });
+    ctx.restore();
+    return;
+  }
+  const box = smartChipBox(chip, cell, format, fontFamily);
+  ctx.fillStyle = SMART_CHIP_FILL;
+  ctx.beginPath();
+  ctx.roundRect(box.x, box.y, box.width, box.height, Math.min(box.height / 2, 8));
+  ctx.fill();
+  const iconBox = { x: box.x + 2, y: box.y + 2, width: box.icon, height: box.icon };
+  if (chip.kind === 'person') {
+    const r = box.icon / 2;
+    ctx.fillStyle = chip.color;
+    ctx.beginPath();
+    ctx.arc(iconBox.x + r, iconBox.y + r, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `500 ${Math.round(box.icon * 0.5)}px ${fontFamily}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(chip.initials, iconBox.x + r, iconBox.y + r + 0.5);
+  } else if (chip.kind === 'file') {
+    paintIcon(ctx, 'table_view', iconBox, '#0f9d58');
+  }
+  const size = fontSizeOf(format);
+  ctx.font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = SMART_CHIP_TEXT;
+  ctx.fillText(chip.text, box.textX, box.y + box.height / 2 + size * 0.04);
+  ctx.restore();
 }
 
 /**
@@ -427,6 +545,7 @@ function paintMarks(input: PaintInput, pane: Pane) {
     const cell = { x: left, y: top, width: right - left, height: bottom - top };
     const format = input.style(merge?.top ?? row, merge?.left ?? col);
     if (mark.chips) paintChips(ctx, mark.chips, cell, format, input.fontFamily);
+    if (mark.smartChip) paintSmartChip(ctx, mark.smartChip, cell, format, input.fontFamily);
     if (mark.checkbox !== undefined) {
       paintCheckbox(ctx, checkboxBox(cell, format), mark.checkbox, format?.color ?? theme.text);
     }

@@ -255,8 +255,18 @@ export function useMenus(): Menu[] {
           ),
         },
         'separator',
-        command('Checkbox', () => controller.insertCheckbox()),
-        command('Dropdown', () => controller.insertDropdown()),
+        {
+          label: 'Smart chips',
+          icon: 'alternate_email',
+          items: [
+            command('People', () => controller.startSmartChip('People'), { icon: 'person' }),
+            command('File', () => controller.startSmartChip('Files'), { icon: 'table_view' }),
+            command('Date', () => controller.startSmartChip('Dates'), { icon: 'event' }),
+            command('Rating', () => controller.startSmartChip('Ratings'), { icon: 'star' }),
+          ],
+        },
+        command('Checkbox', () => controller.insertCheckbox(), { icon: 'check_box' }),
+        command('Dropdown', () => controller.insertDropdown(), { icon: 'arrow_drop_down' }),
         'separator',
         command('Comment', () => controller.insertComment(), {
           icon: 'add_comment',

@@ -171,7 +171,7 @@ export class FunctionHint {
  * Puts `popup` under the editor, or above it if there's no room below, measured on screen (the
  * editor may be scaled by the grid's zoom).
  */
-function place(editor: HTMLElement, popup: HTMLElement) {
+export function place(editor: HTMLElement, popup: HTMLElement) {
   const container = popup.offsetParent as HTMLElement | null;
   if (!container) return;
   const box = editor.getBoundingClientRect();
