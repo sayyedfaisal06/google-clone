@@ -254,6 +254,7 @@ export function useMenus(): Menu[] {
             command(name, () => controller.insertFunction(name)),
           ),
         },
+        command('Link', () => controller.insertLink(), { icon: 'link', shortcut: `${MOD}K` }),
         'separator',
         {
           label: 'Smart chips',

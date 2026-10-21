@@ -41,6 +41,7 @@ import { ContextMenu } from './context-menu.ts';
 import type { SheetChart } from './chart-data.ts';
 import { ChartLayer } from './charts.ts';
 import { DropdownList, DropdownSuggestions, matchingOptions } from './dropdown-list.ts';
+import { LinkBox, LinkPreview, RangePrompt } from './link-box.ts';
 import styles from './Grid.module.css';
 import { FilterMenu } from './filter-menu.ts';
 import { Formula } from './formula/formula.ts';
@@ -48,7 +49,7 @@ import { FormulaError } from './formula/values.ts';
 import type { Value } from './formula/values.ts';
 import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
-import { formatAddress } from './address.ts';
+import { addressRange, formatAddress, parseAddress } from './address.ts';
 import type {
   EditEnd,
   FormulaSession,
@@ -281,6 +282,12 @@ export class GridView implements GridCommands {
   /** A dropdown's options that match what's typed into its cell. */
   readonly #dropdownSuggestions: DropdownSuggestions;
   readonly #chipCard: ChipCard;
+  /** Insert > Link's box, and "Select a data range" while a range to link to is picked. */
+  readonly #linkBox: LinkBox;
+  readonly #rangePrompt: RangePrompt;
+  /** A link's card, by its cell while it's pointed at or clicked. */
+  readonly #linkPreview: LinkPreview;
+  #linkPreviewTimer = 0;
   #chipCardTimer = 0;
   /** The @ menu's section, when started from Insert > Smart chips (null: every section). */
   #chipSection: SmartChipSection | null = null;
@@ -380,6 +387,12 @@ export class GridView implements GridCommands {
     this.#commentCard = new CommentCard(elements.container);
     this.#smartMenu = new SmartChipMenu(elements.container, elements.editor);
     this.#dropdownSuggestions = new DropdownSuggestions(elements.container, elements.editor);
+    this.#linkBox = new LinkBox(elements.container, () => this.focus());
+    this.#rangePrompt = new RangePrompt(elements.container);
+    this.#linkPreview = new LinkPreview(elements.container, (inside) => {
+      clearTimeout(this.#linkPreviewTimer);
+      if (!inside) this.#hideLinkPreviewSoon();
+    });
     this.#chipCard = new ChipCard(elements.container, (inside) => {
       clearTimeout(this.#chipCardTimer);
       if (!inside) this.#hideChipCardSoon();
@@ -494,6 +507,10 @@ export class GridView implements GridCommands {
     this.#noteBox.hide();
     this.#commentCard.hide();
     this.#smartMenu.destroy();
+    this.#linkBox.close(false);
+    this.#rangePrompt.hide();
+    this.#linkPreview.hide();
+    clearTimeout(this.#linkPreviewTimer);
     this.#dropdownSuggestions.destroy();
     this.#chipCard.hide();
     clearTimeout(this.#chipCardTimer);
@@ -1190,6 +1207,165 @@ export class GridView implements GridCommands {
     );
   }
 
+  /**
+   * Insert > Link (Ctrl+K): the link box under the active cell (as in Sheets), to link it to a web
+   * page, a sheet, a named range or a range picked on the grid.
+   */
+  insertLink() {
+    const model = this.#model;
+    const { active } = this.#selection;
+    this.#commitEdit();
+    this.#linkPreview.hide();
+    if (model.getInput(active.row, active.col) instanceof Formula) {
+      this.#showToast(
+        'Cannot create hyperlink. Cell may be non-editable or may contain a formula.',
+      );
+      return;
+    }
+    this.#scrollIntoView(active);
+    const layout = this.#layout();
+    const zoom = this.#zoom;
+    const range = model.mergeAt(active.row, active.col) ?? rangeOf(active);
+    const { workbook } = model;
+    const text = model.getDisplay(active.row, active.col)?.text ?? '';
+    this.#linkBox.open({
+      anchor: {
+        left: layout.colX(range.left) * zoom,
+        top: layout.rowY(range.top) * zoom,
+        bottom: layout.rowY(range.bottom + 1) * zoom,
+      },
+      text,
+      link: model.formatAt(active.row, active.col)?.link ?? '',
+      sheets: workbook.visibleSheets.map((sheet) => ({
+        label: sheet.name,
+        link: `#gid=${sheet.gid}`,
+        kind: 'sheet' as const,
+      })),
+      ranges: workbook.namedRanges.map((named) => ({
+        label: named.name,
+        link: rangeLink(named.sheet, named.range),
+        kind: 'range' as const,
+      })),
+      apply: (shown, link) => this.#setLink(active, shown, link),
+      pickRange: () => this.#pickLinkRange(active, text),
+    });
+  }
+
+  /** A cell's link, if it has one (and shows some text to click). */
+  #linkAt(cell: CellPosition): string | null {
+    const link = this.#model.formatAt(cell.row, cell.col)?.link;
+    return link && this.#model.getDisplay(cell.row, cell.col)?.text ? link : null;
+  }
+
+  /** Points at a cell: after a moment its link's card shows (and leaving hides it), as in Sheets. */
+  #showLinkPreviewAt(point: Point) {
+    const layout = this.#layout();
+    const hit = this.#inClientArea(point) ? layout.hitTest(point.x, point.y) : null;
+    const cell = hit?.area === 'cell' ? { row: hit.row, col: hit.col } : null;
+    const key = cell && this.#linkAt(cell) ? `${cell.row}:${cell.col}` : null;
+    if (key && key === this.#linkPreview.key) {
+      clearTimeout(this.#linkPreviewTimer);
+      return;
+    }
+    clearTimeout(this.#linkPreviewTimer);
+    if (cell && key) {
+      this.#linkPreviewTimer = window.setTimeout(() => this.#showLinkPreview(cell), LINK_DELAY_MS);
+    } else if (this.#linkPreview.key) this.#hideLinkPreviewSoon();
+  }
+
+  #hideLinkPreviewSoon() {
+    clearTimeout(this.#linkPreviewTimer);
+    this.#linkPreviewTimer = window.setTimeout(() => this.#linkPreview.hide(), LINK_DELAY_MS);
+  }
+
+  /** A cell's link card: what it links to, to open, copy, edit or remove the link. */
+  #showLinkPreview(cell: CellPosition) {
+    clearTimeout(this.#linkPreviewTimer);
+    const link = this.#linkAt(cell);
+    if (!link || this.#editor.mode !== 'idle') {
+      this.#linkPreview.hide();
+      return;
+    }
+    const model = this.#model;
+    const layout = this.#layout();
+    const zoom = this.#zoom;
+    const range = model.mergeAt(cell.row, cell.col) ?? rangeOf(cell);
+    const place = linkPlace(model, link);
+    this.#linkPreview.show(
+      `${cell.row}:${cell.col}`,
+      {
+        link,
+        title: place ? place.label : link,
+        detail: null,
+        internal: place !== null,
+        open: () => this.#openLink(link),
+        copy: () => {
+          void navigator.clipboard
+            ?.writeText(new URL(link, window.location.href).href)
+            .then(() => this.#showToast('Link copied to clipboard'));
+        },
+        edit: () => {
+          this.#selectCell(cell);
+          this.insertLink();
+        },
+        remove: () => {
+          const builder = new EditBuilder(model);
+          builder.setFormat(cell.row, cell.col, {
+            ...model.formatAt(cell.row, cell.col),
+            link: undefined,
+          });
+          this.#apply(builder.build({ range: rangeOf(cell) }));
+        },
+      },
+      {
+        left: layout.colX(range.left) * zoom,
+        top: layout.rowY(range.top) * zoom,
+        bottom: layout.rowY(range.bottom + 1) * zoom,
+      },
+    );
+  }
+
+  /** Follows a link: a place in this spreadsheet is shown, a web address opens in a new tab. */
+  #openLink(link: string) {
+    const place = linkPlace(this.#model, link);
+    if (!place) {
+      window.open(link, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (this.#controller) this.#controller.showSheet(place.sheet, place.range ?? undefined);
+    else if (place.sheet === this.#model && place.range) this.select(place.range);
+  }
+
+  /** Links a cell (Insert > Link); an empty one also gets the text to show. */
+  #setLink(cell: CellPosition, text: string, link: string) {
+    const model = this.#model;
+    const builder = new EditBuilder(model);
+    if (model.getInput(cell.row, cell.col) === null) builder.setInput(cell.row, cell.col, text);
+    builder.setFormat(cell.row, cell.col, { ...model.formatAt(cell.row, cell.col), link });
+    this.#apply(builder.build({ range: rangeOf(cell) }));
+  }
+
+  /**
+   * "Select a range of cells to link": the selection, as it's changed on the grid, is what the
+   * cell will link to once OK is pressed (as in Sheets).
+   */
+  #pickLinkRange(cell: CellPosition, text: string) {
+    const model = this.#model;
+    this.#rangePrompt.show(
+      formatAddress(currentRange(this.#selection), model.rowCount, model.columnCount),
+      (value) => {
+        this.#selectCell(cell);
+        this.focus();
+        const address = value === null ? null : parseAddress(value);
+        if (!address) return;
+        const sheet = address.sheet ? model.workbook.sheetByName(address.sheet) : model;
+        if (!sheet) return;
+        const range = addressRange(address, sheet.rowCount, sheet.columnCount);
+        this.#setLink(cell, text || (value ?? ''), rangeLink(sheet, range));
+      },
+    );
+  }
+
   /** Insert > Comment (Ctrl+Alt+M): opens the active cell's comments, to write one. */
   insertComment() {
     const { active } = this.#selection;
@@ -1647,6 +1823,7 @@ export class GridView implements GridCommands {
   }
 
   #onScroll = () => {
+    this.#linkPreview.hide();
     const { scroller } = this.#elements;
     this.#scrollPosition = { left: scroller.scrollLeft, top: scroller.scrollTop };
     this.#scheduleRender();
@@ -1983,6 +2160,12 @@ export class GridView implements GridCommands {
     }: { scrollTo?: CellPosition; keepTabOrigin?: boolean; keepSelectAll?: boolean } = {},
   ) {
     this.#selection = selection;
+    if (this.#rangePrompt.isOpen) {
+      const model = this.#model;
+      this.#rangePrompt.update(
+        formatAddress(currentRange(selection), model.rowCount, model.columnCount),
+      );
+    }
     if (!keepTabOrigin) this.#tabOrigin = null;
     if (!keepSelectAll) this.#selectAllCycle = null;
     if (scrollTo) this.#scrollIntoView(scrollTo);
@@ -2307,6 +2490,7 @@ export class GridView implements GridCommands {
         this.#updateHover(point);
         this.#showNoteAt(point);
         this.#showChipCardAt(point);
+        this.#showLinkPreviewAt(point);
       } else this.#updateHover(null);
       return;
     }
@@ -2381,6 +2565,10 @@ export class GridView implements GridCommands {
       this.#freezeTo(drag.axis, drag.count);
     } else if (drag.kind === 'select') {
       this.#applyPaint();
+      const { active } = this.#selection;
+      if (rangesEqual(currentRange(this.#selection), this.#activeRange())) {
+        this.#showLinkPreview(active);
+      }
     } else if (drag.kind === 'fill') {
       if (drag.target) {
         const toggle = IS_MAC ? event.altKey : event.ctrlKey;
@@ -3034,10 +3222,15 @@ export class GridView implements GridCommands {
       } else this.#pasteValuesOnly = true;
       return;
     }
-    // Insert a comment (Ctrl+Alt+M), as in Sheets.
+    // Insert a comment (Ctrl+Alt+M) or a link (Ctrl+K), as in Sheets.
     if (shortcut && altKey && code === 'KeyM') {
       event.preventDefault();
       this.insertComment();
+      return;
+    }
+    if (shortcut && !altKey && !shiftKey && code === 'KeyK') {
+      event.preventDefault();
+      this.insertLink();
       return;
     }
     // Toggle the filter (Ctrl+Shift+L), and open a filter button's menu (Alt+Down).
@@ -3117,6 +3310,12 @@ export class GridView implements GridCommands {
         this.#advance(shiftKey ? 'left' : 'right');
         break;
       case 'Enter':
+        // Alt+Enter opens the cell's link, as in Sheets.
+        if (altKey && this.#linkAt(this.#selection.active)) {
+          event.preventDefault();
+          this.#openLink(this.#linkAt(this.#selection.active) ?? '');
+          break;
+        }
         event.preventDefault();
         if (!rangesEqual(currentRange(this.#selection), this.#activeRange())) {
           this.#advance(shiftKey ? 'up' : 'down');
@@ -3136,6 +3335,10 @@ export class GridView implements GridCommands {
       case 'Escape':
         if (this.#paint) {
           this.#endPaint();
+          break;
+        }
+        if (this.#linkPreview.key) {
+          this.#linkPreview.hide();
           break;
         }
         // Abandons a drag in progress (nothing is filled or resized when it's released).
@@ -3359,6 +3562,7 @@ export class GridView implements GridCommands {
       return;
     }
     this.#typed = mode === 'enter';
+    this.#linkPreview.hide();
     this.#scrollIntoView(cell);
     const model = this.#model;
     const editor = this.#editor;
@@ -4044,4 +4248,29 @@ function readTheme(element: HTMLElement): GridTheme {
     accent: read('--grid-selection'),
     fontFamily: read('--grid-font'),
   };
+}
+
+/** A link to a range of a sheet in this spreadsheet, as Sheets writes one. */
+function rangeLink(sheet: SheetModel, range: CellRange): string {
+  return `#gid=${sheet.gid}&range=${formatAddress(range, sheet.rowCount, sheet.columnCount)}`;
+}
+
+/** How long the pointer rests on (or leaves) a link before its card shows (or hides), as in Sheets. */
+const LINK_DELAY_MS = 250;
+
+/** The place in this spreadsheet a `#gid=…&range=…` link goes to, if it's one. */
+function linkPlace(
+  model: SheetModel,
+  link: string,
+): { sheet: SheetModel; range: CellRange | null; label: string } | null {
+  if (!link.startsWith('#')) return null;
+  const params = new URLSearchParams(link.slice(1));
+  const gid = params.get('gid');
+  const sheet =
+    gid !== null && /^\d+$/.test(gid) ? model.workbook.sheetByGid(Number(gid)) : undefined;
+  if (!sheet) return null;
+  const address = params.get('range');
+  const parsed = address ? parseAddress(address) : null;
+  const range = parsed ? addressRange(parsed, sheet.rowCount, sheet.columnCount) : null;
+  return { sheet, range, label: range ? `${sheet.name}!${address}` : sheet.name };
 }
