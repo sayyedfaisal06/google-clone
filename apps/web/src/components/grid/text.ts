@@ -1,5 +1,5 @@
 import { CELL_FONT_SIZE, MAX_TEXT_LENGTH, MEASURE_CACHE_SIZE } from './constants.ts';
-import type { CellFormat } from './format.ts';
+import type { CellFormat, TextRotation } from './format.ts';
 
 /** Line height as a multiple of the font size, and the baseline's distance below a line's top (Sheets). */
 export const LINE_HEIGHT = 1.2;
@@ -14,6 +14,20 @@ export function cellText(text: string): string {
 export function cellFont(format: CellFormat | undefined, defaultFamily: string): string {
   const family = format?.fontFamily ? `"${format.fontFamily}", ${defaultFamily}` : defaultFamily;
   return `${format?.italic ? 'italic ' : ''}${format?.bold ? 700 : 400} ${fontSizeOf(format)}px ${family}`;
+}
+
+/**
+ * The height text needs when rotated (Format > Rotation): its lines turned by the angle, or its
+ * letters stacked one under another.
+ */
+export function rotatedHeight(text: string, font: string, size: number, rotation: TextRotation) {
+  const lines = text.split('\n');
+  const lineHeight = size * LINE_HEIGHT;
+  if (rotation === 'vertical')
+    return Math.max(...lines.map((line) => [...line].length)) * lineHeight;
+  const angle = (rotation * Math.PI) / 180;
+  const width = Math.max(...lines.map((line) => textWidth(line, font)));
+  return width * Math.abs(Math.sin(angle)) + lines.length * lineHeight * Math.abs(Math.cos(angle));
 }
 
 export function fontSizeOf(format: CellFormat | undefined): number {

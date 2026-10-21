@@ -15,6 +15,12 @@ export type FormatType =
 
 export type Alignment = 'left' | 'right' | 'center';
 export type VerticalAlignment = 'top' | 'middle' | 'bottom';
+/**
+ * Text rotation (Format > Rotation in Sheets): an angle in degrees, -90 to 90, counter-clockwise
+ * (45 is "Tilt up", 90 "Rotate up"), or letters stacked one under another.
+ */
+export type TextRotation = number | 'vertical';
+
 /** What text too wide for its cell does: spill into empty neighbours, wrap onto more lines, or clip. */
 export type WrapMode = 'overflow' | 'wrap' | 'clip';
 /** Border line styles, as in Sheets: thin/medium/thick are solid lines 1, 2 and 3px wide. */
@@ -59,6 +65,8 @@ export interface CellFormat {
   verticalAlign?: VerticalAlignment;
   /** Absent: overflow. */
   wrap?: WrapMode;
+  /** Absent: horizontal. */
+  rotation?: TextRotation;
   borders?: CellBorders;
 }
 

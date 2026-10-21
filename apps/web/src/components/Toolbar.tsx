@@ -8,6 +8,7 @@ import type {
   Alignment,
   BorderStyle,
   CellFormat,
+  TextRotation,
   VerticalAlignment,
   WrapMode,
 } from './grid/format.ts';
@@ -15,7 +16,7 @@ import { FUNCTION_HELP } from './grid/formula/help.ts';
 import { useWorkbook } from './grid/workbook-context.ts';
 import { ColorIcon, Icon } from './Icon.tsx';
 import type { IconName } from './Icon.tsx';
-import { COMMON_FUNCTIONS, NUMBER_FORMATS, ZOOMS } from './menus.ts';
+import { COMMON_FUNCTIONS, NUMBER_FORMATS, ROTATIONS, ZOOMS } from './menus.ts';
 import styles from './Toolbar.module.css';
 import { ColorPalette } from './toolbar/ColorPalette.tsx';
 import { MenuSearch } from './toolbar/MenuSearch.tsx';
@@ -520,6 +521,55 @@ export function Toolbar({ className }: ToolbarProps) {
               />
             )}
           </ToolbarPopover>
+          <ToolbarPopover
+            label="Text rotation"
+            trigger={<Icon name={rotationIcon(format.rotation)} />}
+            disabled={disabled}
+            control={control()}
+          >
+            {(close) => (
+              <div className={styles.rotation}>
+                <div className={styles.choices}>
+                  {ROTATIONS.map((rotation) => (
+                    <button
+                      key={rotation.label}
+                      type="button"
+                      className={styles.button}
+                      aria-label={rotation.label}
+                      title={rotation.label}
+                      aria-pressed={format.rotation === rotation.value}
+                      onClick={() => {
+                        close();
+                        controller.setStyle({ rotation: rotation.value });
+                      }}
+                    >
+                      <Icon name={rotation.icon} />
+                    </button>
+                  ))}
+                </div>
+                <label className={styles.customAngle}>
+                  Custom angle
+                  <input
+                    type="number"
+                    min={-90}
+                    max={90}
+                    step={5}
+                    defaultValue={typeof format.rotation === 'number' ? format.rotation : 0}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'Enter') return;
+                      event.preventDefault();
+                      const angle = Math.round(Number(event.currentTarget.value));
+                      if (!Number.isFinite(angle)) return;
+                      close();
+                      const clamped = Math.max(-90, Math.min(90, angle));
+                      controller.setStyle({ rotation: clamped === 0 ? undefined : clamped });
+                    }}
+                  />
+                  °
+                </label>
+              </div>
+            )}
+          </ToolbarPopover>
         </>
       ),
     },
@@ -610,6 +660,15 @@ export function Toolbar({ className }: ToolbarProps) {
       </div>
     </div>
   );
+}
+
+/** The rotation menu's icon for a cell's rotation (a custom angle tilts up or down). */
+function rotationIcon(rotation: TextRotation | undefined): IconName {
+  const exact = ROTATIONS.find((r) => r.value === rotation);
+  if (exact) return exact.icon;
+  return typeof rotation === 'number' && rotation < 0
+    ? 'text_rotation_angledown'
+    : 'text_rotation_angleup';
 }
 
 function iconOf<T extends string>(options: { value: T; icon: IconName }[], value: T): IconName {

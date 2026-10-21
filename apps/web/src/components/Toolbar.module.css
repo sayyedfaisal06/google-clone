@@ -453,3 +453,25 @@
   display: flex;
   gap: 2px;
 }
+
+.rotation {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.customAngle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+
+  & input {
+    width: 64px;
+    height: 28px;
+    padding: 0 6px;
+    border: 1px solid #747775;
+    border-radius: 4px;
+    font: inherit;
+  }
+}

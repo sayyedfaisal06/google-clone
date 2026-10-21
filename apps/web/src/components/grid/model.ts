@@ -20,7 +20,7 @@ import type { CellRange, Selection } from './selection.ts';
 import { AxisSizes } from './sizes.ts';
 import { inverseChange, lineMap, remapKeys, remapSet } from './structure.ts';
 import type { StructureChange } from './structure.ts';
-import { cellFont, cellText, fontSizeOf, LINE_HEIGHT, textLines } from './text.ts';
+import { cellFont, cellText, fontSizeOf, LINE_HEIGHT, rotatedHeight, textLines } from './text.ts';
 import type { Workbook } from './workbook.ts';
 
 export type Axis = 'rows' | 'columns';
@@ -692,9 +692,21 @@ export class SheetModel {
       const size = fontSizeOf(format);
       const wrap = format?.wrap === 'wrap';
       const display = this.getDisplay(row, col);
+      const rotation = format?.rotation;
       // One line in the default font fits the default height.
-      if (!display || (size <= CELL_FONT_SIZE && !wrap && !display.text.includes('\n'))) continue;
+      if (
+        !display ||
+        (!rotation && size <= CELL_FONT_SIZE && !wrap && !display.text.includes('\n'))
+      ) {
+        continue;
+      }
       if (this.mergeAt(row, col)) continue;
+      if (rotation) {
+        const font = cellFont(format, this.workbook.fontFamily);
+        const height = rotatedHeight(display.text, font, size, rotation);
+        needed = Math.max(needed, Math.ceil(height + CELL_PADDING.top + CELL_PADDING.bottom + 1));
+        continue;
+      }
       const width = wrap ? this.columns.size(col) - CELL_H_INSET : null;
       const lines = textLines(display.text, cellFont(format, this.workbook.fontFamily), width);
       needed = Math.max(

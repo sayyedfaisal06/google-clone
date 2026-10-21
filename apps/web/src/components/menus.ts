@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 
 import { createSpreadsheet } from '../lib/spreadsheets.ts';
 import { download, toCsv } from './grid/file-io.ts';
-import type { FormatType } from './grid/format.ts';
+import type { FormatType, TextRotation } from './grid/format.ts';
 import { columnLabel } from './grid/labels.ts';
 import { useWorkbook } from './grid/workbook-context.ts';
 import { writeXlsx } from './grid/xlsx.ts';
@@ -47,6 +47,16 @@ const SHIFT = IS_MAC ? '⇧' : 'Shift+';
 export const ZOOMS = [0.5, 0.75, 0.9, 1, 1.25, 1.5, 2];
 /** Insert > Function and the toolbar's Σ: the functions Sheets lists first. */
 export const COMMON_FUNCTIONS = ['SUM', 'AVERAGE', 'COUNT', 'MAX', 'MIN'];
+
+/** Format > Rotation and the toolbar's rotation menu, as Sheets lists them. */
+export const ROTATIONS: { value: TextRotation | undefined; label: string; icon: IconName }[] = [
+  { value: undefined, label: 'None', icon: 'text_rotation_none' },
+  { value: 45, label: 'Tilt up', icon: 'text_rotation_angleup' },
+  { value: -45, label: 'Tilt down', icon: 'text_rotation_angledown' },
+  { value: 'vertical', label: 'Stack vertically', icon: 'text_rotate_vertical' },
+  { value: 90, label: 'Rotate up', icon: 'text_rotate_up' },
+  { value: -90, label: 'Rotate down', icon: 'text_rotation_down' },
+];
 
 export const NUMBER_FORMATS: ({ type: FormatType; label: string; example?: string } | null)[] = [
   { type: 'general', label: 'Automatic' },
@@ -335,6 +345,16 @@ export function useMenus(): Menu[] {
               icon: 'format_text_clip',
             }),
           ],
+        },
+        {
+          label: 'Rotation',
+          icon: 'text_rotation_angleup',
+          items: ROTATIONS.map((rotation) =>
+            command(rotation.label, () => controller.setStyle({ rotation: rotation.value }), {
+              icon: rotation.icon,
+              checked: format.rotation === rotation.value,
+            }),
+          ),
         },
         {
           label: 'Merge cells',

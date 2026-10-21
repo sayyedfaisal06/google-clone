@@ -6,7 +6,7 @@ import {
   HEADER_WIDTH,
   MAX_SPILL_COLUMNS,
 } from './constants.ts';
-import type { Alignment, Border, CellFormat } from './format.ts';
+import type { Alignment, Border, CellFormat, TextRotation } from './format.ts';
 import { columnLabel } from './labels.ts';
 import type { GridLayout, Pane } from './layout.ts';
 import type { Axis, CellDisplay } from './model.ts';
@@ -243,6 +243,8 @@ interface TextRun {
   underline: boolean;
   strikethrough: boolean;
   clip: Rect | null;
+  /** Rotated text: `x`/`y` are from this centre, after turning by `angle` (radians, anticlockwise). */
+  rotate?: { cx: number; cy: number; angle: number };
 }
 
 /** Selection state of a row/column header: some of its cells, or all of them, are selected. */
@@ -678,6 +680,10 @@ function layoutText(
   widths: number[],
   region: Rect,
 ) {
+  if (format?.rotation) {
+    layoutRotated(input, runs, align, format, format.rotation, font, lines, widths, region);
+    return;
+  }
   const size = fontSizeOf(format);
   const lineHeight = size * LINE_HEIGHT;
   const blockHeight = lines.length * lineHeight;
@@ -707,6 +713,110 @@ function layoutText(
       underline: format?.underline ?? false,
       strikethrough: format?.strikethrough ?? false,
       clip,
+    });
+  });
+}
+
+/**
+ * Rotated text (Format > Rotation): the lines as a block turned by the angle and placed in the
+ * region by the cell's alignment, as an upright box of the turned block's size would be; stacked
+ * text has its letters one under another (each line a column). Tilted text may run over the
+ * columns beside it (as in Sheets) but not past its rows.
+ */
+function layoutRotated(
+  input: PaintInput,
+  runs: TextRun[],
+  align: Alignment,
+  format: CellFormat,
+  rotation: TextRotation,
+  font: string,
+  lines: string[],
+  widths: number[],
+  region: Rect,
+) {
+  const size = fontSizeOf(format);
+  const lineHeight = size * LINE_HEIGHT;
+  const style = {
+    font,
+    size,
+    color: format.color ?? input.theme.text,
+    underline: format.underline ?? false,
+    strikethrough: format.strikethrough ?? false,
+  };
+  const place = (width: number, height: number) => {
+    const vertical = format.verticalAlign ?? 'bottom';
+    return {
+      x:
+        align === 'right'
+          ? region.x + region.width - CELL_PADDING.right - GRIDLINE - width
+          : align === 'center'
+            ? region.x + (region.width - GRIDLINE - width) / 2
+            : region.x + CELL_PADDING.left,
+      y:
+        vertical === 'top'
+          ? region.y + CELL_PADDING.top
+          : vertical === 'middle'
+            ? region.y + (region.height - GRIDLINE - height) / 2
+            : region.y + region.height - CELL_PADDING.bottom - height,
+    };
+  };
+  const rows = { y: region.y, height: region.height - GRIDLINE };
+
+  if (rotation === 'vertical') {
+    const columns = lines.map((line) => [...line]);
+    const gap = size * 0.5;
+    const columnWidths = columns.map((chars) =>
+      Math.max(0, ...chars.map((c) => textWidth(c, font))),
+    );
+    const width = columnWidths.reduce((sum, w) => sum + w, 0) + gap * (columns.length - 1);
+    const height = Math.max(...columns.map((chars) => chars.length)) * lineHeight;
+    const { x, y } = place(width, height);
+    const clip = { x: region.x, ...rows, width: region.width - GRIDLINE };
+    let left = x;
+    columns.forEach((chars, i) => {
+      chars.forEach((char, j) => {
+        const width = textWidth(char, font);
+        runs.push({
+          ...style,
+          text: char,
+          x: left + (columnWidths[i] - width) / 2,
+          y: y + j * lineHeight + size * BASELINE,
+          width,
+          clip,
+        });
+      });
+      left += columnWidths[i] + gap;
+    });
+    return;
+  }
+
+  const angle = (rotation * Math.PI) / 180;
+  const width = Math.max(...widths);
+  const height = lines.length * lineHeight;
+  const cos = Math.abs(Math.cos(angle));
+  const sin = Math.abs(Math.sin(angle));
+  const boxWidth = width * cos + height * sin;
+  const boxHeight = width * sin + height * cos;
+  const { x, y } = place(boxWidth, boxHeight);
+  const left = Math.min(region.x, x);
+  const clip = {
+    x: left,
+    ...rows,
+    width: Math.max(region.x + region.width - GRIDLINE, x + boxWidth) - left,
+  };
+  const rotate = { cx: x + boxWidth / 2, cy: y + boxHeight / 2, angle };
+  lines.forEach((text, i) => {
+    if (!text) return;
+    const offset =
+      align === 'right' ? width - widths[i] : align === 'center' ? (width - widths[i]) / 2 : 0;
+    runs.push({
+      ...style,
+      text,
+      x: -width / 2 + offset,
+      y: -height / 2 + i * lineHeight + size * BASELINE,
+      width: widths[i],
+      clip,
+      rotate,
     });
   });
 }
@@ -757,7 +867,8 @@ function layoutRow(
     if (!cell) continue;
 
     const format = input.style(row, column);
-    const wrap = format?.wrap ?? 'overflow';
+    // Rotated text neither wraps nor spills.
+    const wrap = format?.rotation ? 'clip' : (format?.wrap ?? 'overflow');
     const font = cellFont(format, input.fontFamily);
     const lines = textLines(
       cell.text,
@@ -831,7 +942,7 @@ function paintText(ctx: CanvasRenderingContext2D, dpr: number, runs: TextRun[]) 
   ctx.textBaseline = 'alphabetic';
   const groups = new Map<string, TextRun[]>();
   for (const run of runs) {
-    if (run.clip) continue;
+    if (run.clip || run.rotate) continue;
     const key = `${run.font}|${run.color}`;
     const group = groups.get(key);
     if (group) group.push(run);
@@ -851,6 +962,10 @@ function paintText(ctx: CanvasRenderingContext2D, dpr: number, runs: TextRun[]) 
     ctx.beginPath();
     ctx.rect(run.clip.x, run.clip.y, run.clip.width, run.clip.height);
     ctx.clip();
+    if (run.rotate) {
+      ctx.translate(run.rotate.cx, run.rotate.cy);
+      ctx.rotate(-run.rotate.angle);
+    }
     ctx.font = run.font;
     ctx.fillStyle = run.color;
     ctx.fillText(run.text, run.x, run.y);

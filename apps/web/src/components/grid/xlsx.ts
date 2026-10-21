@@ -117,6 +117,11 @@ function styleOf(cell: ExcelJs.Cell): CellFormat | undefined {
       format.verticalAlign = alignment.vertical;
     }
     if (alignment.wrapText) format.wrap = 'wrap';
+    // Excel's rotation is the same as Sheets': degrees counter-clockwise, or stacked.
+    const rotation = alignment.textRotation;
+    if (rotation === 'vertical' || (typeof rotation === 'number' && rotation !== 0)) {
+      format.rotation = rotation;
+    }
   }
   if (border) {
     const borders: CellBorders = {};
@@ -323,11 +328,12 @@ function applyStyle(cell: ExcelJs.Cell, format: CellFormat) {
   if (format.fill) {
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: argb(format.fill) } };
   }
-  if (format.align || format.verticalAlign || format.wrap === 'wrap') {
+  if (format.align || format.verticalAlign || format.wrap === 'wrap' || format.rotation) {
     cell.alignment = {
       horizontal: format.align,
       vertical: format.verticalAlign,
       wrapText: format.wrap === 'wrap' || undefined,
+      textRotation: format.rotation,
     };
   }
   if (format.borders) {
