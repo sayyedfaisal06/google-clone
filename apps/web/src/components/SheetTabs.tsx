@@ -106,11 +106,14 @@ export function SheetTabs({
   useLayoutEffect(() => {
     const list = tabListRef.current;
     if (!list) return;
-    const update = () =>
+    // Widths are fractional, so a pixel over doesn't count.
+    const update = () => {
+      const overflows = list.scrollWidth - list.clientWidth > 1;
       setOverflow({
-        left: list.scrollLeft > 0,
-        right: list.scrollLeft + list.clientWidth < list.scrollWidth - 1,
+        left: overflows && list.scrollLeft > 1,
+        right: overflows && list.scrollLeft + list.clientWidth < list.scrollWidth - 1,
       });
+    };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(list);
