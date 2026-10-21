@@ -135,6 +135,25 @@
   overscroll-behavior: none;
   /* Native panning only: no double-tap zoom, so a double tap edits the cell. */
   touch-action: pan-x pan-y;
+
+  /* The grid's scrollbars sit on a pale track edged in grey (the thumb is the page's). */
+  &::-webkit-scrollbar-track,
+  &::-webkit-scrollbar-corner {
+    border: 0 solid #e1e3e1;
+    background: #faf9f8;
+  }
+
+  &::-webkit-scrollbar-track:vertical {
+    border-left-width: 1px;
+  }
+
+  &::-webkit-scrollbar-track:horizontal {
+    border-top-width: 1px;
+  }
+
+  &::-webkit-scrollbar-corner {
+    border-width: 1px 0 0 1px;
+  }
 }
 
 /* Handles that take pointer input above the scroll layer (see GridControls). */

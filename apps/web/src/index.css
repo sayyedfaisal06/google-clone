@@ -125,6 +125,48 @@ body {
   flex-direction: column;
 }
 
+/*
+ * Scrollbars: a thin, light, rounded thumb on no track, a little darker under the pointer. Styled
+ * scrollbars always show, so they don't fade in when something scrolls by itself.
+ */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  min-height: 28px;
+  border: 2px solid transparent;
+  border-radius: 5px;
+  background: #e1e3e1 padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: #c4c7c5;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: #a8abab;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button {
+  width: 0;
+  height: 0;
+}
+
+/* Browsers without the above. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #e1e3e1 transparent;
+  }
+}
+
 h1,
 h2,
 h3,
