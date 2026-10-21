@@ -103,7 +103,7 @@ import {
   ratingStars,
   smartChipBox,
 } from './render.ts';
-import type { CellMarks, CellSmartChip } from './render.ts';
+import type { CellHover, CellMarks, CellSmartChip } from './render.ts';
 import {
   addRange,
   cellAddress,
@@ -300,6 +300,8 @@ export class GridView implements GridCommands {
   #toastTimer = 0;
   /** The cell whose note is showing on hover. */
   #hoverNote: string | null = null;
+  /** The checkbox or chip under the mouse, drawn a shade darker. */
+  #hover: CellHover | null = null;
   readonly #resizeObserver: ResizeObserver;
   readonly #listeners = new AbortController();
   readonly #unsubscribe: () => void;
@@ -431,6 +433,7 @@ export class GridView implements GridCommands {
     on(container, 'pointerup', this.#onPointerUp);
     on(container, 'pointercancel', this.#onPointerUp);
     on(container, 'contextmenu', this.#onContextMenu);
+    on(container, 'pointerleave', () => this.#updateHover(null));
     on(this.#controls.fillHandle, 'pointerdown', this.#onFillHandleDown);
     on(this.#controls.fillHandle, 'dblclick', this.#onFillHandleDoubleClick);
     on(this.#controls.startHandle, 'pointerdown', this.#onTouchHandleDown);
@@ -1414,6 +1417,8 @@ export class GridView implements GridCommands {
     kind: 'checkbox' | 'dropdown' | 'chip' | 'rating';
     cell: CellPosition;
     star?: number;
+    /** Which of a dropdown's chips (chip style). */
+    chip?: number;
   } | null {
     const hit = layout.hitTest(point.x, point.y);
     if (hit.area !== 'cell') return null;
@@ -1453,7 +1458,8 @@ export class GridView implements GridCommands {
         format,
         this.#theme.fontFamily,
       );
-      return chips.some(inside) ? { kind: 'dropdown', cell } : null;
+      const chip = chips.findIndex(inside);
+      return chip === -1 ? null : { kind: 'dropdown', cell, chip };
     }
     return style === 'arrow' && point.x >= box.x + box.width - 18
       ? { kind: 'dropdown', cell }
@@ -1708,6 +1714,7 @@ export class GridView implements GridCommands {
       theme: this.#theme,
       style: this.#style,
       marks: this.#marks,
+      hover: drag ? null : this.#hover,
       fontFamily: this.#theme.fontFamily,
       filter: model.filter
         ? {
@@ -2259,9 +2266,10 @@ export class GridView implements GridCommands {
       // Over the scroller or its spacer (which covers the sheet), not the editor or handles.
       if (event.pointerType === 'mouse' && this.#elements.scroller.contains(event.target as Node)) {
         this.#updateCursor(point);
+        this.#updateHover(point);
         this.#showNoteAt(point);
         this.#showChipCardAt(point);
-      }
+      } else this.#updateHover(null);
       return;
     }
     this.#pointer = point;
@@ -2406,6 +2414,22 @@ export class GridView implements GridCommands {
       return down > 0 ? { ...source, bottom: cell.row } : { ...source, top: cell.row };
     }
     return right > 0 ? { ...source, right: cell.col } : { ...source, left: cell.col };
+  }
+
+  /** Shades the checkbox or chip under the mouse (`null`: none), as Sheets does. */
+  #updateHover(point: Point | null) {
+    const control =
+      point && this.#inClientArea(point) ? this.#cellControlAt(this.#layout(), point) : null;
+    const next: CellHover | null =
+      control &&
+      control.kind !== 'rating' &&
+      (control.kind !== 'dropdown' || control.chip !== undefined)
+        ? { ...control.cell, chip: control.chip }
+        : null;
+    const hover = this.#hover;
+    if (hover?.row === next?.row && hover?.col === next?.col && hover?.chip === next?.chip) return;
+    this.#hover = next;
+    this.#scheduleRender();
   }
 
   #updateCursor(point: Point) {

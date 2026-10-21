@@ -101,6 +101,25 @@ export function textLines(text: string, font: string, width: number | null): str
   return lines;
 }
 
+/**
+ * `text` cut short to fit `width`, ending in "…", as Sheets cuts a chip's text; when not even one
+ * letter and "…" fit, just the first letter, or nothing.
+ */
+export function fitText(text: string, font: string, width: number): string {
+  if (textWidth(text, font) <= width) return text;
+  const chars = [...text];
+  // The most letters (keeping at least two off) that fit with "…".
+  let low = 0;
+  let high = chars.length - 2;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (textWidth(`${chars.slice(0, mid).join('')}…`, font) <= width) low = mid;
+    else high = mid - 1;
+  }
+  if (low > 0) return `${chars.slice(0, low).join('')}…`;
+  return chars[0] && textWidth(chars[0], font) <= width ? chars[0] : '';
+}
+
 /** How many leading characters of `text` fit in `width` (at least one). */
 function longestFit(text: string, font: string, width: number): number {
   let low = 1;

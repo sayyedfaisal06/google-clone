@@ -13,7 +13,16 @@ import { columnLabel } from './labels.ts';
 import type { GridLayout, Pane } from './layout.ts';
 import type { Axis, CellDisplay } from './model.ts';
 import type { CellPosition, CellRange, Selection } from './selection.ts';
-import { BASELINE, cellFont, fontSizeOf, LINE_HEIGHT, textLines, textWidth } from './text.ts';
+import { mixColors } from './conditional.ts';
+import {
+  BASELINE,
+  cellFont,
+  fitText,
+  fontSizeOf,
+  LINE_HEIGHT,
+  textLines,
+  textWidth,
+} from './text.ts';
 import type { GridTheme } from './types.ts';
 
 /*
@@ -71,6 +80,13 @@ export interface CellMarks {
   smartChip?: CellSmartChip;
 }
 
+/** The checkbox or chip under the mouse: its cell and, for a dropdown's chips, which one. */
+export interface CellHover {
+  row: number;
+  col: number;
+  chip?: number;
+}
+
 interface Box {
   x: number;
   y: number;
@@ -102,8 +118,9 @@ export function checkboxBox(cell: Box, format: CellFormat | undefined): Box {
   return { x, y: alignedTop(cell, size, format), width: size, height: size };
 }
 
-/** A chip's box and where its text starts; the last chip has the dropdown arrow. */
+/** A chip's box, its text (cut to fit, ending in "…") and where it starts; the last has the arrow. */
 export interface ChipBox extends Box {
+  label: string;
   textX: number;
   arrowX: number | null;
 }
@@ -111,10 +128,13 @@ export interface ChipBox extends Box {
 const CHIP_PADDING = 8;
 const CHIP_GAP = 4;
 const CHIP_ARROW = 8;
+/** Room after a chip's text for the dropdown arrow. */
+const CHIP_ARROW_SPACE = CHIP_GAP + CHIP_ARROW + 6;
 
 /**
  * Where a cell's chips go, left to right from the cell's left padding (as Sheets lays them out).
- * With nothing chosen, one empty chip fills the cell, its arrow at the right.
+ * With nothing chosen, one empty chip fills the cell, its arrow at the right. Chips stay inside the
+ * cell: the last one that fits is cut short with "…" (and has the arrow); any after it don't show.
  */
 export function chipBoxes(
   chips: readonly CellChip[],
@@ -125,29 +145,44 @@ export function chipBoxes(
   const size = fontSizeOf(format);
   const height = Math.round(size * 1.3);
   const y = alignedTop(cell, height, format);
-  if (chips.length === 0) {
-    const x = cell.x + CELL_PADDING.left;
-    const width = Math.max(CHIP_ARROW + 12, cell.width - CELL_PADDING.left - CELL_PADDING.right);
-    return [{ x, y, width, height, textX: x + CHIP_PADDING, arrowX: x + width - 6 - CHIP_ARROW }];
-  }
-  const font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
-  let x = cell.x + CELL_PADDING.left;
-  return chips.map((chip, i) => {
-    const last = i === chips.length - 1;
-    const text = chip.text ? textWidth(chip.text, font) : 0;
-    const arrow = last ? (chip.text ? CHIP_GAP : 0) + CHIP_ARROW + 6 : CHIP_PADDING;
-    const width = CHIP_PADDING + text + arrow;
-    const box = {
-      x,
-      y,
-      width,
-      height,
-      textX: x + CHIP_PADDING,
-      arrowX: last ? x + width - 6 - CHIP_ARROW : null,
-    };
-    x += width + CHIP_GAP;
-    return box;
+  const left = cell.x + CELL_PADDING.left;
+  const right = Math.max(left + CHIP_ARROW + 12, cell.x + cell.width - CELL_PADDING.right);
+  const box = (x: number, width: number, label: string, arrow: boolean): ChipBox => ({
+    x,
+    y,
+    width,
+    height,
+    label,
+    textX: x + CHIP_PADDING,
+    arrowX: arrow ? x + width - 6 - CHIP_ARROW : null,
   });
+  if (chips.length === 0) return [box(left, right - left, '', true)];
+  const font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
+  const natural = (chip: CellChip, last: boolean) =>
+    CHIP_PADDING +
+    textWidth(chip.text, font) +
+    (last ? (chip.text ? CHIP_ARROW_SPACE : CHIP_ARROW + 6) : CHIP_PADDING);
+  // The narrowest a cut chip gets: "…" and the arrow.
+  const least = CHIP_PADDING + textWidth('…', font) + CHIP_ARROW_SPACE;
+  const boxes: ChipBox[] = [];
+  let x = left;
+  for (let i = 0; i < chips.length; i++) {
+    const chip = chips[i];
+    const last = i === chips.length - 1;
+    const width = natural(chip, last);
+    // Room for this one in full and (unless it's the last) at least a cut-short next one.
+    if (x + width + (last ? 0 : CHIP_GAP + least) <= right) {
+      boxes.push(box(x, width, chip.text, last));
+      x += width + CHIP_GAP;
+      continue;
+    }
+    // The last one shown: as much of it as fits, with the arrow.
+    const shown = Math.min(natural(chip, true), right - x);
+    const room = shown - CHIP_PADDING - CHIP_ARROW_SPACE;
+    boxes.push(box(x, shown, fitText(chip.text, font, room), true));
+    break;
+  }
+  return boxes;
 }
 
 const SMART_CHIP_FILL = '#e8eaed';
@@ -155,27 +190,30 @@ const SMART_CHIP_TEXT = '#1f1f1f';
 const STAR_FILLED = '#444746';
 const STAR_EMPTY = '#747775';
 
-/** A person, file or date chip's box (with room for an avatar or icon) and where its text goes. */
+/**
+ * A person, file or date chip's box (with room for an avatar or icon), its text and where that goes.
+ * The chip stays inside the cell, its text cut short with "…" when it doesn't fit.
+ */
 export function smartChipBox(
   chip: Exclude<CellSmartChip, { kind: 'rating' }>,
   cell: Box,
   format: CellFormat | undefined,
   fontFamily: string,
-): Box & { textX: number; icon: number } {
+): Box & { label: string; textX: number; icon: number } {
   const size = fontSizeOf(format);
   const height = Math.round(size * 1.3);
   const icon = chip.kind === 'date' ? 0 : height - 4;
-  const text = textWidth(
-    chip.text,
-    cellFont({ ...format, bold: false, italic: false }, fontFamily),
-  );
+  const font = cellFont({ ...format, bold: false, italic: false }, fontFamily);
   const x = cell.x + CELL_PADDING.left;
   const textX = x + (icon ? 2 + icon + 4 : CHIP_PADDING);
+  const room = cell.x + cell.width - CELL_PADDING.right - CHIP_PADDING - textX;
+  const label = fitText(chip.text, font, room);
   return {
     x,
     y: alignedTop(cell, height, format),
-    width: textX - x + text + CHIP_PADDING,
+    width: textX - x + textWidth(label, font) + CHIP_PADDING,
     height,
+    label,
     textX,
     icon,
   };
@@ -216,6 +254,7 @@ function paintSmartChip(
   cell: Box,
   format: CellFormat | undefined,
   fontFamily: string,
+  hovered: boolean,
 ) {
   ctx.save();
   ctx.beginPath();
@@ -230,7 +269,7 @@ function paintSmartChip(
     return;
   }
   const box = smartChipBox(chip, cell, format, fontFamily);
-  ctx.fillStyle = SMART_CHIP_FILL;
+  ctx.fillStyle = hovered ? hoverShade(SMART_CHIP_FILL) : SMART_CHIP_FILL;
   ctx.beginPath();
   ctx.roundRect(box.x, box.y, box.width, box.height, Math.min(box.height / 2, 8));
   ctx.fill();
@@ -254,8 +293,93 @@ function paintSmartChip(
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = SMART_CHIP_TEXT;
-  ctx.fillText(chip.text, box.textX, box.y + box.height / 2 + size * 0.04);
+  ctx.fillText(box.label, box.textX, box.y + box.height / 2 + size * 0.04);
   ctx.restore();
+}
+
+/** A chip under the mouse: its fill 10% of the way to black, as Sheets shades it. */
+function hoverShade(fill: string): string {
+  return mixColors(fill, '#000000', 0.1);
+}
+
+/** WCAG contrast ratio of two `#rrggbb` colours (1 to 21). */
+function contrast(a: string, b: string): number {
+  const luminance = (color: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = (parseInt(color.slice(i, i + 2), 16) || 0) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+/**
+ * `color` made darker (or lighter) in steps of 10% lightness until its contrast with `background`
+ * is over `least`; black (or white) if no step gets there.
+ */
+function standOut(color: string, background: string, darker: boolean, least: number): string {
+  if (contrast(color, background) > least) return color;
+  const [h, sat, l] = toHsl(color);
+  for (let light = l; light >= 0 && light <= 1; light += darker ? -0.1 : 0.1) {
+    const step = fromHsl(h, sat, light);
+    if (contrast(step, background) > least) return step;
+  }
+  return darker ? '#000000' : '#ffffff';
+}
+
+function toHsl(color: string): [number, number, number] {
+  const [r, g, b] = [1, 3, 5].map((i) => (parseInt(color.slice(i, i + 2), 16) || 0) / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const sat = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  const h =
+    max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h / 6, sat, l];
+}
+
+function fromHsl(h: number, sat: number, l: number): string {
+  const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat;
+  const p = 2 * l - q;
+  const channel = (t: number) => {
+    const u = t < 0 ? t + 1 : t > 1 ? t - 1 : t;
+    const v =
+      u < 1 / 6
+        ? p + (q - p) * 6 * u
+        : u < 1 / 2
+          ? q
+          : u < 2 / 3
+            ? p + (q - p) * (2 / 3 - u) * 6
+            : p;
+    return Math.round(v * 255)
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return `#${channel(h + 1 / 3)}${channel(h)}${channel(h - 1 / 3)}`;
+}
+
+/** Contrast a checkbox needs with its cell (Sheets' minimum); one step more when hovered. */
+const CHECKBOX_CONTRAST = 3;
+
+/**
+ * A checkbox's colour in a cell without a text colour, worked out from the cell's fill as Sheets
+ * does: the fill darkened, or a pale tint of it lightened, until it stands out (whichever stands
+ * out more), so grey on white. Hovered, it's a step further (darker on light fills).
+ */
+function checkboxColor(fill: string, hovered: boolean): string {
+  const least = CHECKBOX_CONTRAST;
+  const darker = standOut(fill, fill, true, least);
+  const lighter = standOut(mixColors(fill, '#ffffff', 0.8), fill, false, least);
+  const [dark, light] = [contrast(darker, fill), contrast(lighter, fill)];
+  if (dark < least && light < least) return '#000000';
+  if (!hovered) return dark > light ? darker : lighter;
+  return dark > light
+    ? standOut(fill, fill, true, least + 1)
+    : standOut('#ffffff', fill, false, least + 1);
 }
 
 /**
@@ -291,6 +415,7 @@ function paintChips(
   cell: Box,
   format: CellFormat | undefined,
   fontFamily: string,
+  hovered: number | null,
 ) {
   const boxes = chipBoxes(chips, cell, format, fontFamily);
   const size = fontSizeOf(format);
@@ -302,12 +427,12 @@ function paintChips(
   ctx.textBaseline = 'middle';
   boxes.forEach((box, i) => {
     const chip = chips[i] ?? { text: '', fill: '#e8eaed', color: '#000000' };
-    ctx.fillStyle = chip.fill;
+    ctx.fillStyle = i === hovered ? hoverShade(chip.fill) : chip.fill;
     ctx.beginPath();
     ctx.roundRect(box.x, box.y, box.width, box.height, Math.min(box.height / 2, 8));
     ctx.fill();
     ctx.fillStyle = chip.color;
-    if (chip.text) ctx.fillText(chip.text, box.textX, box.y + box.height / 2 + size * 0.04);
+    if (box.label) ctx.fillText(box.label, box.textX, box.y + box.height / 2 + size * 0.04);
     if (box.arrowX !== null) {
       const cy = box.y + box.height / 2;
       ctx.beginPath();
@@ -343,6 +468,8 @@ export interface PaintInput {
   fontFamily: string;
   /** Marks for the cells in `range` (only cells that have some), by `row:col`. */
   marks: (range: CellRange) => Map<string, CellMarks>;
+  /** Drawn a shade darker, as in Sheets. */
+  hover: CellHover | null;
   /** The filter: buttons go in its first row; `active` columns are filtered. */
   filter: { range: CellRange; active: ReadonlySet<number> } | null;
   headerFont: string;
@@ -580,10 +707,16 @@ function paintMarks(input: PaintInput, pane: Pane) {
     }
     const cell = { x: left, y: top, width: right - left, height: bottom - top };
     const format = input.style(merge?.top ?? row, merge?.left ?? col);
-    if (mark.chips) paintChips(ctx, mark.chips, cell, format, input.fontFamily);
-    if (mark.smartChip) paintSmartChip(ctx, mark.smartChip, cell, format, input.fontFamily);
+    const hover = input.hover?.row === row && input.hover.col === col ? input.hover : null;
+    if (mark.chips) {
+      paintChips(ctx, mark.chips, cell, format, input.fontFamily, hover?.chip ?? null);
+    }
+    if (mark.smartChip) {
+      paintSmartChip(ctx, mark.smartChip, cell, format, input.fontFamily, hover !== null);
+    }
     if (mark.checkbox !== undefined) {
-      paintCheckbox(ctx, checkboxBox(cell, format), mark.checkbox, format?.color ?? theme.text);
+      const color = format?.color ?? checkboxColor(format?.fill ?? theme.background, !!hover);
+      paintCheckbox(ctx, checkboxBox(cell, format), mark.checkbox, color);
     }
   }
   ctx.restore();
