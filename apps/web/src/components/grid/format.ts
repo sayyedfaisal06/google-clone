@@ -149,8 +149,13 @@ export function serialFromDate(date: Date): number {
   );
 }
 
+/** The date and time (UTC fields) of a serial number, to the second. */
+export function serialToDate(serial: number): Date {
+  return new Date(Math.round(((serial - UNIX_EPOCH_SERIAL) * MS_PER_DAY) / 1000) * 1000);
+}
+
 function serialParts(serial: number) {
-  const date = new Date(Math.round(((serial - UNIX_EPOCH_SERIAL) * MS_PER_DAY) / 1000) * 1000);
+  const date = serialToDate(serial);
   const pad = (n: number) => String(n).padStart(2, '0');
   return {
     date: `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`,

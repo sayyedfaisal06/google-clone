@@ -25,6 +25,13 @@ export type Token =
       colAbsolute: boolean;
     })
   | (ReferenceToken & {
+      type: 'rows';
+      top: number;
+      bottom: number;
+      topAbsolute: boolean;
+      bottomAbsolute: boolean;
+    })
+  | (ReferenceToken & {
       type: 'columns';
       left: number;
       right: number;
@@ -34,7 +41,7 @@ export type Token =
   | (Span & { type: 'function'; name: string })
   | (Span & { type: 'name'; name: string })
   | (Span & { type: 'operator'; value: string })
-  | (Span & { type: '(' | ')' | ',' | ':' });
+  | (Span & { type: '(' | ')' | ',' | ':' | '{' | '}' | ';' });
 
 export class FormulaSyntaxError extends Error {}
 
@@ -44,6 +51,7 @@ const STRING = /"((?:[^"]|"")*)"/y;
 const ERROR = /#(DIV\/0!|N\/A|NAME\?|NULL!|NUM!|REF!|VALUE!|ERROR!)/iy;
 const SHEET = /(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!/y;
 const COLUMNS = /(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_.(])/y;
+const ROWS = /(\$?)(\d+):(\$?)(\d+)(?![\w.:(])/y;
 const CELL = /(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_.(])/y;
 const IDENTIFIER = /[A-Za-z_][A-Za-z0-9_.]*/y;
 const OPERATOR = /<=|>=|<>|[-+*/^&=<>%]/y;
@@ -70,7 +78,26 @@ export function tokenize(source: string, partial = false): Token[] {
   /** A cell or column reference at `pos`, optionally after a `Sheet!` prefix. */
   const reference = (start: number, sheet?: string): Token | null => {
     const refStart = pos;
-    let match = at(COLUMNS);
+    let match = at(ROWS);
+    if (match) {
+      const top = Number(match[2]) - 1;
+      const bottom = Number(match[4]) - 1;
+      if (top >= 0 && bottom >= 0 && top < MAX_ROWS && bottom < MAX_ROWS) {
+        pos = ROWS.lastIndex;
+        return {
+          type: 'rows',
+          sheet,
+          top: Math.min(top, bottom),
+          bottom: Math.max(top, bottom),
+          topAbsolute: match[1] === '$',
+          bottomAbsolute: match[3] === '$',
+          start,
+          refStart,
+          end: pos,
+        };
+      }
+    }
+    match = at(COLUMNS);
     if (match) {
       const left = columnIndex(match[2]);
       const right = columnIndex(match[4]);
@@ -119,7 +146,11 @@ export function tokenize(source: string, partial = false): Token[] {
     const start = pos;
     let match: RegExpExecArray | null;
 
-    if ((match = at(STRING))) {
+    // Whole rows (`1:3`) before numbers, which would take the `1`.
+    const rows = /^\$?\d/.test(source.slice(pos, pos + 2)) ? reference(start) : null;
+    if (rows) {
+      tokens.push(rows);
+    } else if ((match = at(STRING))) {
       pos = STRING.lastIndex;
       tokens.push({ type: 'string', value: match[1].replace(/""/g, '"'), start, end: pos });
     } else if ((match = at(NUMBER))) {
@@ -158,9 +189,13 @@ export function tokenize(source: string, partial = false): Token[] {
       } else if ((match = at(OPERATOR))) {
         pos = OPERATOR.lastIndex;
         tokens.push({ type: 'operator', value: match[0], start, end: pos });
-      } else if ('(),:'.includes(source[pos])) {
+      } else if ('(),:{};'.includes(source[pos])) {
         pos++;
-        tokens.push({ type: source[start] as '(' | ')' | ',' | ':', start, end: pos });
+        tokens.push({
+          type: source[start] as '(' | ')' | ',' | ':' | '{' | '}' | ';',
+          start,
+          end: pos,
+        });
       } else {
         if (partial) break;
         throw new FormulaSyntaxError(`Unexpected "${source[pos]}"`);

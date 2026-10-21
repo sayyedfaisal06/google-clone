@@ -12,13 +12,15 @@ export type Node =
   | { type: 'error'; code: ErrorCode }
   | { type: 'blank' }
   | { type: 'cell'; sheet?: string; row: number; col: number }
-  /** `bottom` is Infinity for whole columns (`A:C`). */
+  /** `bottom` is Infinity for whole columns (`A:C`), `right` for whole rows (`1:3`). */
   | { type: 'range'; sheet?: string; top: number; left: number; bottom: number; right: number }
   | { type: 'name'; name: string }
   | { type: 'unary'; operator: '+' | '-'; operand: Node }
   | { type: 'percent'; operand: Node }
   | { type: 'binary'; operator: BinaryOperator; left: Node; right: Node }
-  | { type: 'call'; name: string; args: Node[] };
+  | { type: 'call'; name: string; args: Node[] }
+  /** An array literal, `{1, 2; 3, 4}`: rows split by `;`, columns by `,`. */
+  | { type: 'array'; rows: Node[][] };
 
 /** Lowest to highest. Unary minus binds tighter than `^`, so -2^2 = 4 (as in Sheets and Excel). */
 const PRECEDENCE: Record<BinaryOperator, number> = {
@@ -109,6 +111,15 @@ class Parser {
         return { type: 'error', code: token.code };
       case 'name':
         return { type: 'name', name: token.name };
+      case 'rows':
+        return {
+          type: 'range',
+          sheet: token.sheet,
+          top: token.top,
+          bottom: token.bottom,
+          left: 0,
+          right: Infinity,
+        };
       case 'columns':
         return {
           type: 'range',
@@ -154,6 +165,20 @@ class Parser {
         const node = this.#expression(1);
         this.#expect(')');
         return node;
+      }
+      case '{': {
+        const rows: Node[][] = [[]];
+        for (;;) {
+          rows[rows.length - 1].push(this.#expression(1));
+          const separator = this.#tokens[this.#pos++];
+          if (separator?.type === '}') break;
+          if (separator?.type === ';') rows.push([]);
+          else if (separator?.type !== ',') throw new FormulaSyntaxError('Expected , ; or }');
+        }
+        if (rows.some((row) => row.length !== rows[0].length)) {
+          throw new FormulaSyntaxError('Array rows must be the same length');
+        }
+        return { type: 'array', rows };
       }
       default:
         throw new FormulaSyntaxError(`Unexpected ${token.type}`);

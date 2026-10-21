@@ -7,8 +7,8 @@ import type { Workbook } from '../workbook.ts';
 import { evaluate } from './evaluate.ts';
 import { Formula } from './formula.ts';
 import type { Node } from './parse.ts';
-import { FormulaError, scalar } from './values.ts';
-import type { EvalContext, RangeValue, Value } from './values.ts';
+import { FormulaError, isRange, scalar } from './values.ts';
+import type { Argument, EvalContext, RangeValue, Value } from './values.ts';
 
 /** A cell anywhere in the workbook, packed into one number. */
 type Key = number;
@@ -35,6 +35,19 @@ interface Registration {
   cells: Key[];
   ranges: RangeDependency[];
 }
+
+/** An array result spread over the cells from its formula's cell (the anchor) down and right. */
+interface Spill {
+  sheetId: number;
+  top: number;
+  left: number;
+  values: Value[][];
+  /** The anchor watches the covered cells: data typed there blocks the spill. */
+  dependency: RangeDependency;
+}
+
+/** Most cells one array result may spill into. */
+const MAX_SPILL_CELLS = 200_000;
 
 interface CellAddress {
   sheet: SheetModel;
@@ -72,14 +85,28 @@ export class FormulaEngine {
   readonly #volatile = new Set<Key>();
   /** Formulas referring to a sheet that doesn't exist (yet). */
   readonly #missingSheet = new Set<Key>();
+  /** Array results that spilled, by their formula's cell. */
+  readonly #spills = new Map<Key, Spill>();
+  /** Cells covered by a spill (not its anchor) → the anchor. */
+  readonly #spillOwners = new Map<Key, Key>();
+  /** Array results that couldn't spill: their formula watches the area, to spill once it's clear. */
+  readonly #blocked = new Map<Key, RangeDependency>();
+  /** Formulas whose result may be an array; they're evaluated before spills are looked up. */
+  readonly #arrayFormulas = new Set<Key>();
+  #spillsStale = false;
+  #ensuringSpills = false;
 
   constructor(workbook: Workbook) {
     this.#workbook = workbook;
   }
 
-  /** Computed value of a cell: its literal value, or its formula's result. */
+  /**
+   * Computed value of a cell: its literal value, its formula's result, or for an empty cell, a
+   * value spilled into it by an array formula nearby.
+   */
   value(sheet: SheetModel, row: number, col: number): Value {
     const input = sheet.getInput(row, col);
+    if (input === null) return this.#spilledValue(sheet, row, col);
     if (!(input instanceof Formula)) return input;
     const key = keyOf(sheet.id, row, col);
     if (!this.#cache.has(key)) this.#evaluateBottomUp({ sheet, row, col, key });
@@ -118,6 +145,11 @@ export class FormulaEngine {
    */
   rebuild() {
     this.#cache.clear();
+    this.#spills.clear();
+    this.#blocked.clear();
+    this.#spillOwners.clear();
+    this.#arrayFormulas.clear();
+    this.#spillsStale = true;
     this.#cellDependents.clear();
     this.#rangeDependencies.clear();
     this.#registrations.clear();
@@ -154,7 +186,16 @@ export class FormulaEngine {
         registration.ranges.push(dependency);
       }
     }
+    // Named ranges read like the ranges they name.
+    for (const name of formula.names) {
+      const named = this.#workbook.namedRange(name);
+      if (!named) continue;
+      const dependency = { sheetId: named.sheet.id, range: named.range, dependent: key };
+      this.#rangeDependencies.add(dependency);
+      registration.ranges.push(dependency);
+    }
     if (formula.volatile) this.#volatile.add(key);
+    if (formula.mayReturnArray) this.#arrayFormulas.add(key);
     this.#registrations.set(key, registration);
   }
 
@@ -171,14 +212,24 @@ export class FormulaEngine {
     }
     this.#volatile.delete(key);
     this.#missingSheet.delete(key);
+    this.#arrayFormulas.delete(key);
+    this.#clearSpill(key);
   }
 
   #invalidate(keys: Key[]) {
     const queue = [...keys];
     const seen = new Set(queue);
+    this.#spillsStale = true;
     while (queue.length > 0) {
       const key = queue.pop() as Key;
       this.#cache.delete(key);
+      // A spill goes with its formula's value: the cells it covered change too.
+      for (const covered of this.#clearSpill(key)) {
+        if (!seen.has(covered)) {
+          seen.add(covered);
+          queue.push(covered);
+        }
+      }
       const [sheetId, row, col] = decode(key);
       const dependents = [...(this.#cellDependents.get(key) ?? [])];
       for (const { sheetId: id, range, dependent } of this.#rangeDependencies) {
@@ -239,6 +290,7 @@ export class FormulaEngine {
 
   #cellValue(sheet: SheetModel, row: number, col: number): Value {
     const input = sheet.getInput(row, col);
+    if (input === null) return this.#spilledValue(sheet, row, col);
     if (!(input instanceof Formula)) return input;
     const key = keyOf(sheet.id, row, col);
     if (this.#cache.has(key)) return this.#cache.get(key) ?? null;
@@ -247,12 +299,114 @@ export class FormulaEngine {
     this.#evaluating.add(key);
     let value: Value;
     try {
-      value = scalar(evaluate(input.ast, this.#context(sheet)));
+      value = this.#spill(sheet, row, col, key, evaluate(input.ast, this.#context(sheet)));
     } finally {
       this.#evaluating.delete(key);
     }
     this.#cache.set(key, value);
     return value;
+  }
+
+  /**
+   * A formula's result as its cell's value. An array of several values spills into the cells to
+   * the right and below, if they're empty and on the sheet (else #REF!, as in Sheets); the cell
+   * shows the first value.
+   */
+  #spill(sheet: SheetModel, row: number, col: number, key: Key, result: Argument): Value {
+    if (!isRange(result)) return result;
+    if (result.rows === 0 || result.cols === 0) return new FormulaError('#REF!', 'Empty array');
+    if (result.rows === 1 && result.cols === 1) return result.at(0, 0);
+    const bottom = row + result.rows - 1;
+    const right = col + result.cols - 1;
+    if (bottom >= sheet.rowCount || right >= sheet.columnCount) {
+      return new FormulaError('#REF!', 'Array result was not expanded: it would go past the sheet');
+    }
+    if (result.rows * result.cols > MAX_SPILL_CELLS) {
+      return new FormulaError('#REF!', 'Array result too large');
+    }
+    for (let r = row; r <= bottom; r++) {
+      for (let c = col; c <= right; c++) {
+        if (r === row && c === col) continue;
+        const covered = keyOf(sheet.id, r, c);
+        const owner = this.#spillOwners.get(covered);
+        if (sheet.getInput(r, c) !== null || (owner !== undefined && owner !== key)) {
+          this.#clearSpill(key);
+          const watch = {
+            sheetId: sheet.id,
+            range: { top: row, left: col, bottom, right },
+            dependent: key,
+          };
+          this.#blocked.set(key, watch);
+          this.#rangeDependencies.add(watch);
+          return new FormulaError(
+            '#REF!',
+            'Array result was not expanded because it would overwrite data',
+          );
+        }
+      }
+    }
+    const values = Array.from({ length: result.rows }, (_, r) =>
+      Array.from({ length: result.cols }, (_, c) => result.at(r, c)),
+    );
+    const range = { top: row, left: col, bottom, right };
+    const dependency = { sheetId: sheet.id, range, dependent: key };
+    this.#clearSpill(key);
+    this.#spills.set(key, { sheetId: sheet.id, top: row, left: col, values, dependency });
+    this.#rangeDependencies.add(dependency);
+    for (let r = row; r <= bottom; r++) {
+      for (let c = col; c <= right; c++) {
+        if (r !== row || c !== col) this.#spillOwners.set(keyOf(sheet.id, r, c), key);
+      }
+    }
+    return values[0][0];
+  }
+
+  /** Forgets a formula's spill (or blocked spill); returns the cells it covered. */
+  #clearSpill(key: Key): Key[] {
+    const watch = this.#blocked.get(key);
+    if (watch) {
+      this.#blocked.delete(key);
+      this.#rangeDependencies.delete(watch);
+    }
+    const spill = this.#spills.get(key);
+    if (!spill) return [];
+    this.#spills.delete(key);
+    this.#rangeDependencies.delete(spill.dependency);
+    const covered: Key[] = [];
+    spill.values.forEach((rowValues, r) =>
+      rowValues.forEach((_, c) => {
+        if (r === 0 && c === 0) return;
+        const cell = keyOf(spill.sheetId, spill.top + r, spill.left + c);
+        if (this.#spillOwners.get(cell) === key) this.#spillOwners.delete(cell);
+        covered.push(cell);
+      }),
+    );
+    return covered;
+  }
+
+  /** The value an array formula spilled into an empty cell, or null. */
+  #spilledValue(sheet: SheetModel, row: number, col: number): Value {
+    this.#ensureSpills();
+    const owner = this.#spillOwners.get(keyOf(sheet.id, row, col));
+    const spill = owner === undefined ? undefined : this.#spills.get(owner);
+    return spill?.values[row - spill.top]?.[col - spill.left] ?? null;
+  }
+
+  /** Evaluates formulas that may spill, so every spill is known (once after each change). */
+  #ensureSpills() {
+    if (!this.#spillsStale || this.#ensuringSpills) return;
+    this.#ensuringSpills = true;
+    try {
+      for (const key of this.#arrayFormulas) {
+        if (this.#cache.has(key)) continue;
+        const [sheetId, row, col] = decode(key);
+        const sheet = this.#workbook.sheetById(sheetId);
+        if (sheet) this.value(sheet, row, col);
+      }
+      this.#spillsStale = false;
+    } finally {
+      this.#ensuringSpills = false;
+    }
   }
 
   #context(sheet: SheetModel): EvalContext {
@@ -273,6 +427,12 @@ export class FormulaEngine {
           : missingSheet(name);
       },
       now: () => new Date(),
+      name: (name) => {
+        const named = this.#workbook.namedRange(name);
+        return named
+          ? this.#rangeValue(named.sheet, named.range)
+          : new FormulaError('#NAME?', `Unknown range name: ${name}`);
+      },
     };
   }
 
@@ -282,13 +442,30 @@ export class FormulaEngine {
       kind: 'range',
       rows: Math.max(0, range.bottom - range.top + 1),
       cols: Math.max(0, range.right - range.left + 1),
-      *entries() {
-        for (const [row, col] of sheet.cellsIn(range)) {
-          yield [row - range.top, col - range.left, cellValue(row, col)];
-        }
-      },
+      entries: () => this.#rangeEntries(sheet, range),
       at: (row, col) => cellValue(range.top + row, range.left + col),
     };
+  }
+
+  /** A range's filled cells, and cells filled by spills, as `[rowOffset, colOffset, value]`. */
+  *#rangeEntries(sheet: SheetModel, range: CellRange): Generator<[number, number, Value]> {
+    for (const [row, col] of sheet.cellsIn(range)) {
+      yield [row - range.top, col - range.left, this.#cellValue(sheet, row, col)];
+    }
+    this.#ensureSpills();
+    for (const spill of this.#spills.values()) {
+      if (spill.sheetId !== sheet.id) continue;
+      for (let r = 0; r < spill.values.length; r++) {
+        const row = spill.top + r;
+        if (row < range.top || row > range.bottom) continue;
+        for (let c = 0; c < spill.values[r].length; c++) {
+          const col = spill.left + c;
+          if ((r === 0 && c === 0) || col < range.left || col > range.right) continue;
+          const value = spill.values[r][c];
+          if (value !== null) yield [row - range.top, col - range.left, value];
+        }
+      }
+    }
   }
 
   #resolve(sheet: SheetModel, name: string | undefined): SheetModel | undefined {

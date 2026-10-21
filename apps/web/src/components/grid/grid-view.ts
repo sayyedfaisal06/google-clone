@@ -7,11 +7,11 @@ import {
   adjustDecimals,
   borderEdit,
   clearEdit,
-  EditBuilder,
   fillDownTarget,
   fillEdit,
   formatEdit,
   hideLinesEdit,
+  inputEdit,
   mergeEdit,
   moveCellsEdits,
   pasteEdit,
@@ -43,15 +43,19 @@ import type { Value } from './formula/values.ts';
 import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
 import { formatAddress } from './address.ts';
-import type { EditEnd, GridCommands, GridController } from './controller.ts';
+import type { EditEnd, FormulaSession, GridCommands, GridController } from './controller.ts';
 import type { Border, CellFormat, FormatType } from './format.ts';
 import {
   formulaReferences,
   functionSuggestions,
+  lineReferenceText,
   referenceColors,
   referenceTarget,
   referenceText,
 } from './formula/editing.ts';
+import { FUNCTION_NAMES } from './formula/evaluate.ts';
+import { callAt, FUNCTION_HELP } from './formula/help.ts';
+import { quoteSheetName } from './formula/references.ts';
 import type { TextReference } from './formula/editing.ts';
 import { editText, parseInput } from './input.ts';
 import { columnLabel } from './labels.ts';
@@ -87,7 +91,8 @@ import {
 } from './selection.ts';
 import type { CellPosition, CellRange, Selection } from './selection.ts';
 import type { StructureChange } from './structure.ts';
-import { FunctionSuggestions } from './suggestions.ts';
+import { lineMap, mapRange } from './structure.ts';
+import { FunctionHint, FunctionSuggestions } from './suggestions.ts';
 import { cellFont, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
 import type { Step } from './workbook.ts';
@@ -184,8 +189,19 @@ type Drag =
   | { kind: 'freeze'; axis: Axis; count: number }
   /** Dragging the selection by its border; `grab` is the cell taken, relative to its top-left. */
   | { kind: 'move'; source: CellRange; grab: CellPosition; target: CellRange }
-  /** Pointing at cells while typing a formula: their reference is `text[start, end)`. */
-  | { kind: 'reference'; start: number; end: number; anchor: CellPosition };
+  /**
+   * Pointing at cells while typing a formula: their reference is `text[start, end)`. `lines`
+   * when pointing at row or column headers (whole rows or columns).
+   */
+  | {
+      kind: 'reference';
+      start: number;
+      end: number;
+      anchor: CellPosition;
+      lines?: Axis;
+      /** Pointing for a formula typed on another sheet (the controller's FormulaSession). */
+      remote?: boolean;
+    };
 
 interface Point {
   x: number;
@@ -212,11 +228,13 @@ export class GridView implements GridCommands {
   readonly #mirror: GridMirror;
   readonly #menu: ContextMenu;
   readonly #suggestions: FunctionSuggestions;
+  readonly #hint: FunctionHint;
   readonly #conditional: ConditionalStyles;
   readonly #filterMenu: FilterMenu;
   readonly #resizeObserver: ResizeObserver;
   readonly #listeners = new AbortController();
   readonly #unsubscribe: () => void;
+  readonly #unsubscribeController: () => void;
   /** Row/column count when each axis last grew, so it grows once per count. */
   readonly #grownAt: Record<Axis, number> = { rows: -1, columns: -1 };
   #selection: Selection;
@@ -235,6 +253,8 @@ export class GridView implements GridCommands {
   #formulaRefs: (TextReference & { color: number })[] = [];
   /** The reference last put in by clicking a cell, until the formula is typed into. */
   #pointed: { start: number; end: number } | null = null;
+  /** Where arrow keys are pointing while typing a formula (`#pointed` is its reference). */
+  #keyPoint: { anchor: CellPosition; cursor: CellPosition } | null = null;
   /** Escape hid the function suggestions; they stay hidden until the text changes. */
   #suggestionsDismissed = false;
   /** The editor's text is being changed by the grid (pointing or a suggestion), not by typing. */
@@ -277,6 +297,7 @@ export class GridView implements GridCommands {
     this.#menu = new ContextMenu(elements.container, () => this.focus());
     this.#conditional = new ConditionalStyles(model);
     this.#filterMenu = new FilterMenu(elements.container, () => this.focus());
+    this.#hint = new FunctionHint(elements.container, elements.editor);
     this.#suggestions = new FunctionSuggestions(elements.container, elements.editor, (name) =>
       this.#acceptSuggestion(name),
     );
@@ -331,9 +352,13 @@ export class GridView implements GridCommands {
     this.#resizeObserver.observe(scroller);
     this.#watchDpr();
     this.#unsubscribe = model.subscribe(this.#onModelChange);
+    // A formula typed on another sheet outlines its references here as it changes.
+    this.#unsubscribeController = this.#controller?.subscribe(this.#scheduleRender) ?? (() => {});
     this.#controller?.attach(this);
     this.#updateLabel();
     if (document.activeElement === document.body) this.focus();
+    const session = this.#controller?.session;
+    if (session?.sheet === model) this.#resumeSession(session);
   }
 
   destroy() {
@@ -349,9 +374,11 @@ export class GridView implements GridCommands {
     this.#resizeObserver.disconnect();
     this.#dprQuery?.removeEventListener('change', this.#onDprChange);
     this.#unsubscribe();
+    this.#unsubscribeController();
     this.#menu.close(false);
     this.#filterMenu.close(false);
     this.#suggestions.destroy();
+    this.#hint.destroy();
     this.#overlays.destroy();
     this.#controls.destroy();
     this.#mirror.destroy();
@@ -371,9 +398,13 @@ export class GridView implements GridCommands {
       merged: model.merges.some((merge) => intersects(merge, range)),
       canMerge: !isSingleCell(range) && !this.#crossesFreeze(range),
       filtered: model.filter !== null,
-      address: rangesEqual(range, this.#activeRange())
-        ? cellAddress(active)
-        : formatAddress(range, model.rowCount, model.columnCount),
+      address:
+        model.workbook.namedRanges.find(
+          (named) => named.sheet === model && rangesEqual(named.range, range),
+        )?.name ??
+        (rangesEqual(range, this.#activeRange())
+          ? cellAddress(active)
+          : formatAddress(range, model.rowCount, model.columnCount)),
       content: editing
         ? this.#editor.text
         : editText(model.getInput(active.row, active.col), model.formatAt(active.row, active.col)),
@@ -407,6 +438,10 @@ export class GridView implements GridCommands {
     }
     this.#commitEdit();
     if (end !== 'stay') this.#advance(end);
+  }
+
+  selectionRange(): CellRange {
+    return currentRange(this.#selection);
   }
 
   contains(element: Element): boolean {
@@ -650,7 +685,20 @@ export class GridView implements GridCommands {
   #changeStructure(change: StructureChange, select?: CellRange) {
     this.#commitEdit();
     this.#clip = null;
-    this.#model.workbook.apply(structureEdits(this.#model, change, select));
+    // Named ranges on this sheet follow the lines (or go with them).
+    const workbook = this.#model.workbook;
+    const map = lineMap(change);
+    const before = workbook.namedRanges;
+    const after = before.flatMap((named) => {
+      if (named.sheet !== this.#model) return [named];
+      const range = mapRange(named.range, change.axis, map);
+      return range ? [{ ...named, range }] : [];
+    });
+    const renamed = before.some((named) => named.sheet === this.#model);
+    workbook.apply(
+      structureEdits(this.#model, change, select),
+      renamed ? { namedRanges: { before, after } } : {},
+    );
     if (select) this.#selectRange(select);
     else this.#clampSelection();
   }
@@ -1792,8 +1840,10 @@ export class GridView implements GridCommands {
       this.#commitEdit();
       this.#advance(shiftKey ? 'left' : 'right');
     } else if (this.#editor.mode === 'enter' && ARROWS[key]) {
-      // After typing into a cell, arrow keys commit and move (in caret mode they move the caret).
+      // After typing into a cell, arrow keys point at cells for a formula, or commit and move (in
+      // caret mode they move the caret).
       event.preventDefault();
+      if (plain && this.#pointByKey(ARROWS[key], shiftKey)) return;
       this.#commitEdit();
       this.#onIdleKey(event);
     }
@@ -2170,6 +2220,7 @@ export class GridView implements GridCommands {
     if (!this.#editor.cell) return;
     if (!this.#replacing) {
       this.#pointed = null;
+      this.#keyPoint = null;
       this.#suggestionsDismissed = false;
     }
     this.#placeEditor(this.#layout());
@@ -2199,6 +2250,7 @@ export class GridView implements GridCommands {
     );
     this.#editor.fit((width) => layout.colX(layout.columnAt(x + width - 1) + 1) - x);
     this.#suggestions.position();
+    this.#hint.position();
   }
 
   #commitEdit() {
@@ -2206,16 +2258,7 @@ export class GridView implements GridCommands {
     if (!cell) return;
     const text = this.#editor.text;
     this.#endEditor();
-    const model = this.#model;
-    const current = model.formatAt(cell.row, cell.col);
-    const parsed = parseInput(text, current);
-    const builder = new EditBuilder(model);
-    builder.setInput(cell.row, cell.col, parsed.value);
-    // A format detected from the text ($5, 12%, a date) applies unless the cell already has one.
-    if (parsed.format && (!current || current.type === 'general')) {
-      builder.setFormat(cell.row, cell.col, parsed.format);
-    }
-    this.#apply(builder.build({ range: rangeOf(cell) }));
+    this.#apply(inputEdit(this.#model, cell, text));
     this.#updateLabel();
     this.#scheduleRender();
   }
@@ -2232,13 +2275,46 @@ export class GridView implements GridCommands {
    */
   #onFocusOut = (event: FocusEvent) => {
     const to = event.relatedTarget as Element | null;
-    if (to && !to.closest('[data-formula-bar]')) this.#commitEdit();
+    if (!to || to.closest('[data-formula-bar]')) return;
+    // Clicking another sheet's tab where a reference can go keeps the formula going, to point at
+    // cells there (as in Sheets).
+    const editor = this.#editor;
+    const caret = editor.caret ?? editor.text.length;
+    if (
+      to.closest('[role=tab][data-sheet-id]') &&
+      editor.cell &&
+      this.#controller &&
+      referenceTarget(editor.text, caret)
+    ) {
+      this.#controller.startSession({
+        sheet: this.#model,
+        cell: editor.cell,
+        text: editor.text,
+        caret,
+        pointed: this.#pointed,
+      });
+      this.#endEditor();
+      return;
+    }
+    this.#commitEdit();
   };
+
+  /** Back on its sheet, a formula typed while pointing at other sheets goes back into the cell. */
+  #resumeSession(session: FormulaSession) {
+    this.#controller?.endSession();
+    this.#selectCell(session.cell);
+    this.#beginEdit('enter', session.text);
+    this.#editor.setCaret(session.caret);
+    this.#pointed = session.pointed;
+    this.focus();
+  }
 
   #endEditor() {
     this.#editor.end();
     this.#formulaRefs = [];
     this.#pointed = null;
+    this.#keyPoint = null;
+    this.#hint.hide();
     this.#suggestionsDismissed = false;
     this.#suggestions.hide();
     this.#controller?.refresh();
@@ -2259,15 +2335,22 @@ export class GridView implements GridCommands {
 
   /** The formula's references to this sheet, as boxes to outline. */
   #overlayReferences(): OverlayReference[] {
-    if (!this.#editor.cell) return [];
     const model = this.#model;
+    const session = this.#controller?.session;
+    const remote = session && session.sheet !== model ? session : null;
+    if (!this.#editor.cell && !remote) return [];
     const sheet = model.name.toLowerCase();
-    const pointed = this.#pointed;
-    return this.#formulaRefs
-      .filter(
-        (ref) =>
-          (!ref.sheet || ref.sheet.toLowerCase() === sheet) && ref.range.top < model.rowCount,
-      )
+    let refs = this.#formulaRefs;
+    if (remote) {
+      const found = formulaReferences(remote.text);
+      const colors = referenceColors(found, REFERENCE_COLORS);
+      refs = found.map((ref, i) => ({ ...ref, color: colors[i] }));
+    }
+    const pointed = remote ? remote.pointed : this.#pointed;
+    // A reference without a sheet name is to the formula's own sheet.
+    const here = (name: string | undefined) => (name ? name.toLowerCase() === sheet : !remote);
+    return refs
+      .filter((ref) => here(ref.sheet) && ref.range.top < model.rowCount)
       .map((ref) => ({
         range: {
           ...ref.range,
@@ -2285,22 +2368,39 @@ export class GridView implements GridCommands {
     }
   };
 
+  /** Updates the function/name suggestions and, when they're closed, the argument hint. */
   #updateSuggestions() {
-    const caret = this.#editor.caret;
+    const editor = this.#editor;
+    const caret = editor.caret;
+    const editing = editor.mode !== 'idle' && caret !== null;
     const found =
-      this.#editor.mode !== 'idle' && caret !== null && !this.#suggestionsDismissed
-        ? functionSuggestions(this.#editor.text, caret)
+      editing && !this.#suggestionsDismissed
+        ? functionSuggestions(editor.text, caret, this.#rangeNames())
         : null;
     if (found) this.#suggestions.show(found.names);
     else this.#suggestions.hide();
+    const call = editing && !found ? callAt(editor.text, caret) : null;
+    const help = call && FUNCTION_HELP[call.name];
+    if (call && help) this.#hint.show(call.name, help, call.argument);
+    else this.#hint.hide();
+  }
+
+  #rangeNames(): string[] {
+    return this.#model.workbook.namedRanges.map((named) => named.name);
   }
 
   /** Replaces the name being typed with `name(` (or just `name`, before an existing bracket). */
   #acceptSuggestion(name: string | undefined) {
     const editor = this.#editor;
     const caret = editor.caret;
-    const found = caret === null ? null : functionSuggestions(editor.text, caret);
+    const found =
+      caret === null ? null : functionSuggestions(editor.text, caret, this.#rangeNames());
     if (!name || caret === null || !found) return;
+    // A named range goes in as it is; a function gets its opening bracket.
+    if (!FUNCTION_NAMES.includes(name)) {
+      this.#replaceInEditor(found.start, caret, name);
+      return;
+    }
     const bracket = editor.text[caret] === '(';
     this.#replaceInEditor(found.start, caret, bracket ? name : `${name}(`);
     if (bracket) editor.setCaret(found.start + name.length + 1);
@@ -2322,14 +2422,30 @@ export class GridView implements GridCommands {
    */
   #startPointing(point: Point, event: PointerEvent): boolean {
     const editor = this.#editor;
-    const caret = editor.caret;
-    if (editor.mode === 'idle' || caret === null) return false;
+    const session = this.#controller?.session;
+    const remote = session && session.sheet !== this.#model ? session : null;
+    const text = remote ? remote.text : editor.text;
+    const caret = remote ? remote.caret : editor.caret;
+    if ((!remote && editor.mode === 'idle') || caret === null) return false;
     const hit = this.#layout().hitTest(point.x, point.y);
-    const target = hit.area === 'cell' ? referenceTarget(editor.text, caret) : null;
+    const lines: Axis | undefined =
+      hit.area === 'column-header' ? 'columns' : hit.area === 'row-header' ? 'rows' : undefined;
+    const target = hit.area === 'cell' || lines ? referenceTarget(text, caret) : null;
     if (!target) return false;
-    const cell = this.#mergeCorner({ row: hit.row, col: hit.col });
+    // A header points at its whole column/row (`B:B`, `3:3`), as in Sheets.
+    const cell = lines
+      ? { row: Math.max(0, hit.row), col: Math.max(0, hit.col) }
+      : this.#mergeCorner({ row: hit.row, col: hit.col });
     const anchor = event.shiftKey && target.anchor ? target.anchor : cell;
-    this.#drag = { kind: 'reference', start: target.start, end: target.end, anchor };
+    this.#keyPoint = null;
+    this.#drag = {
+      kind: 'reference',
+      start: target.start,
+      end: target.end,
+      anchor,
+      lines,
+      remote: remote !== null,
+    };
     this.#pointAt(cell);
     this.#pointer = point;
     this.#elements.scroller.setPointerCapture(event.pointerId);
@@ -2339,14 +2455,72 @@ export class GridView implements GridCommands {
   /** Points the reference being dragged out at `cell`: that cell, or the range from its anchor. */
   #pointAt(cell: CellPosition) {
     const drag = this.#drag;
-    if (drag?.kind !== 'reference' || this.#editor.mode === 'idle') return;
-    const text = referenceText(rangeOf(drag.anchor, this.#mergeCorner(cell)));
+    if (drag?.kind !== 'reference' || (!drag.remote && this.#editor.mode === 'idle')) return;
+    const reference =
+      drag.lines === 'columns'
+        ? lineReferenceText('columns', drag.anchor.col, cell.col)
+        : drag.lines === 'rows'
+          ? lineReferenceText('rows', drag.anchor.row, cell.row)
+          : referenceText(rangeOf(drag.anchor, this.#mergeCorner(cell)));
+    const session = drag.remote ? this.#controller?.session : null;
+    if (session) {
+      // On another sheet the reference names this sheet: `Sheet2!B3`.
+      const text = `${quoteSheetName(this.#model.name)}!${reference}`;
+      const formula = session.text.slice(0, drag.start) + text + session.text.slice(drag.end);
+      drag.end = drag.start + text.length;
+      this.#controller?.updateSession(formula, drag.end, { start: drag.start, end: drag.end });
+      return;
+    }
+    const text = reference;
     if (this.#editor.text.slice(drag.start, drag.end) !== text) {
       this.#replaceInEditor(drag.start, drag.end, text);
       drag.end = drag.start + text.length;
     }
     this.#pointed = { start: drag.start, end: drag.end };
     this.#scheduleRender();
+  }
+
+  /**
+   * Arrow keys while typing a formula, as in Sheets: where a reference can start, the first press
+   * puts in the cell next to the one being edited, and later presses move it (with Shift, extend
+   * it to a range). Returns whether the key was used.
+   */
+  #pointByKey(direction: Direction, extend: boolean): boolean {
+    const editor = this.#editor;
+    const caret = editor.caret;
+    const editing = editor.cell;
+    if (caret === null || !editing) return false;
+    let span = this.#pointed;
+    let anchor = editing;
+    let cursor = editing;
+    if (!span || span.end !== caret) {
+      const target = referenceTarget(editor.text, caret);
+      if (!target || target.start !== target.end) return false;
+      span = { start: caret, end: caret };
+      extend = false;
+    } else if (this.#keyPoint) {
+      ({ anchor, cursor } = this.#keyPoint);
+    } else {
+      // Carry on from a reference pointed at with the mouse.
+      const from = span;
+      const ref = formulaReferences(editor.text).find(
+        (r) => r.start === from.start && r.end === from.end,
+      );
+      if (!ref) return false;
+      anchor = ref.anchor;
+      cursor = movingCorner(ref.range, ref.anchor);
+    }
+    const [dRow, dCol] = DELTAS[direction];
+    const ctx = this.#navContext();
+    cursor = extend ? stepCell(cursor, dRow, dCol, ctx) : moveCell(cursor, dRow, dCol, ctx);
+    if (!extend) anchor = cursor;
+    const text = referenceText(rangeOf(anchor, cursor));
+    this.#replaceInEditor(span.start, span.end, text);
+    this.#pointed = { start: span.start, end: span.start + text.length };
+    this.#keyPoint = { anchor, cursor };
+    this.#scrollIntoView(cursor);
+    this.#scheduleRender();
+    return true;
   }
 
   /** The top-left cell of the merged cell `cell` is in, or `cell` itself. */

@@ -84,9 +84,37 @@ export interface EvalContext {
     right: number,
   ): RangeValue | FormulaError;
   now(): Date;
+  /** A named range's cells, or #NAME? if there's no such name. */
+  name?(name: string): RangeValue | FormulaError;
 }
 
 export type Argument = Value | RangeValue;
+
+/** An array of values (from `{1,2;3,4}`, ARRAYFORMULA or a function), usable like a range. */
+export function arrayValue(rows: Value[][]): RangeValue {
+  const cols = rows.length > 0 ? rows[0].length : 0;
+  return {
+    kind: 'range',
+    rows: rows.length,
+    cols,
+    *entries() {
+      for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c < cols; c++) {
+          const value = rows[r][c];
+          if (value !== null) yield [r, c, value];
+        }
+      }
+    },
+    at: (r, c) => rows[r]?.[c] ?? null,
+  };
+}
+
+/** A range or array's values, row by row. */
+export function valuesOf(range: RangeValue): Value[][] {
+  return Array.from({ length: range.rows }, (_, r) =>
+    Array.from({ length: range.cols }, (_, c) => range.at(r, c)),
+  );
+}
 
 export function isRange(value: Argument): value is RangeValue {
   return value !== null && typeof value === 'object' && 'kind' in value;

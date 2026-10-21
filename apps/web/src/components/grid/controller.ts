@@ -1,4 +1,5 @@
 import { addressRange, parseAddress } from './address.ts';
+import { inputEdit } from './commands.ts';
 import type { BorderTarget } from './commands.ts';
 import type { ConditionalFormat } from './conditional.ts';
 import { findMatches, replaceInCell } from './find.ts';
@@ -6,11 +7,24 @@ import type { FindMatch, FindOptions } from './find.ts';
 import type { Border, CellFormat, FormatType } from './format.ts';
 import type { SheetModel } from './model.ts';
 import type { Direction } from './navigation.ts';
-import type { CellRange } from './selection.ts';
+import type { CellPosition, CellRange } from './selection.ts';
 import type { Step, Workbook } from './workbook.ts';
 
+/**
+ * A formula being typed for a cell on one sheet while another is shown, to point at cells there
+ * (clicking another sheet's tab mid-formula, as in Sheets). The formula bar edits it.
+ */
+export interface FormulaSession {
+  sheet: SheetModel;
+  cell: CellPosition;
+  text: string;
+  caret: number;
+  /** The reference last put in by pointing, which the next click replaces. */
+  pointed: { start: number; end: number } | null;
+}
+
 /** Side panels that can be open next to the grid. */
-export type Panel = 'conditional-formatting';
+export type Panel = 'conditional-formatting' | 'named-ranges';
 
 /** What the toolbar and formula bar show for the current selection. */
 export interface ToolbarState {
@@ -34,6 +48,8 @@ export interface ToolbarState {
   panel: Panel | null;
   /** The find box (Ctrl+F) or find-and-replace dialog (Ctrl+H), if open. */
   finder: 'find' | 'replace' | null;
+  /** A formula being typed for a cell on another sheet (see FormulaSession). */
+  session: { text: string; caret: number } | null;
 }
 
 /** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
@@ -41,7 +57,7 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 
 /** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
-  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder'>;
+  toolbarState(): Omit<ToolbarState, 'active' | 'panel' | 'finder' | 'session'>;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
   /** Sets format properties on the selection; `undefined` values reset them. */
@@ -53,6 +69,8 @@ export interface GridCommands {
   toggleMerge(): void;
   /** Selects a range (growing the sheet if needed) and scrolls it into view. */
   select(range: CellRange): void;
+  /** The selection's current range. */
+  selectionRange(): CellRange;
   /** Edits the active cell from the formula bar, showing `text` in the cell too. */
   editFromBar(text: string): void;
   finishEdit(end: EditEnd): void;
@@ -72,6 +90,7 @@ const INACTIVE: ToolbarState = {
   editing: false,
   panel: null,
   finder: null,
+  session: null,
 };
 
 /**
@@ -84,6 +103,7 @@ export class GridController {
   #state: ToolbarState = INACTIVE;
   #panel: Panel | null = null;
   #finder: ToolbarState['finder'] = null;
+  #session: FormulaSession | null = null;
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
   readonly #listeners = new Set<() => void>();
@@ -109,7 +129,8 @@ export class GridController {
 
   /** Re-reads the grid's state; listeners are notified only if it changed. */
   refresh() {
-    const shared = { panel: this.#panel, finder: this.#finder };
+    const session = this.#session && { text: this.#session.text, caret: this.#session.caret };
+    const shared = { panel: this.#panel, finder: this.#finder, session };
     const next: ToolbarState = this.#grid
       ? { active: true, ...this.#grid.toolbarState(), ...shared }
       : { ...INACTIVE, ...shared };
@@ -177,6 +198,56 @@ export class GridController {
     this.#grid?.focus();
   }
 
+  get session(): FormulaSession | null {
+    return this.#session;
+  }
+
+  /** Keeps typing a formula while other sheets are shown. */
+  startSession(session: FormulaSession) {
+    this.#session = session;
+    this.refresh();
+  }
+
+  updateSession(text: string, caret: number, pointed: FormulaSession['pointed'] = null) {
+    if (!this.#session) return;
+    this.#session = { ...this.#session, text, caret, pointed };
+    this.refresh();
+  }
+
+  /** Ends the session without writing it (its own sheet's grid is taking the edit back). */
+  endSession() {
+    this.#session = null;
+    this.refresh();
+  }
+
+  /** Writes the formula to its cell and goes back to it, selecting the cell below (as Enter). */
+  commitSession() {
+    const session = this.#session;
+    if (!session) return;
+    this.#session = null;
+    const { sheet, cell } = session;
+    const edit = inputEdit(sheet, cell, session.text);
+    if (edit) this.#workbook.apply([{ sheet, edit }]);
+    const below = Math.min(cell.row + 1, sheet.rowCount - 1);
+    this.showSheet(sheet, { top: below, bottom: below, left: cell.col, right: cell.col });
+    this.refresh();
+  }
+
+  /** Drops the formula and goes back to its cell. */
+  cancelSession() {
+    const session = this.#session;
+    if (!session) return;
+    this.#session = null;
+    const { cell } = session;
+    this.showSheet(session.sheet, {
+      top: cell.row,
+      bottom: cell.row,
+      left: cell.col,
+      right: cell.col,
+    });
+    this.refresh();
+  }
+
   openFinder(mode: 'find' | 'replace') {
     this.#finder = mode;
     this.refresh();
@@ -229,6 +300,7 @@ export class GridController {
   goTo(text: string): boolean {
     const address = parseAddress(text);
     const workbook = this.#workbook;
+    if (!address) return this.#goToName(text.trim());
     const sheet = address?.sheet ? workbook.sheetByName(address.sheet) : workbook.activeSheet;
     if (!address || !sheet) return false;
     if (sheet === workbook.activeSheet) {
@@ -241,6 +313,35 @@ export class GridController {
     }
     this.showSheet(sheet, addressRange(address, sheet.rowCount, sheet.columnCount));
     return true;
+  }
+
+  /**
+   * Goes to a named range; or, for a new valid name, names the selection with it (as typing a
+   * name in Excel's name box does). Returns false if the text can't be a name.
+   */
+  #goToName(name: string): boolean {
+    const workbook = this.#workbook;
+    const named = workbook.namedRange(name);
+    if (named) {
+      if (named.sheet === workbook.activeSheet) {
+        this.#grid?.select(named.range);
+        this.#grid?.focus();
+      } else this.showSheet(named.sheet, named.range);
+      return true;
+    }
+    const grid = this.#grid;
+    if (!grid || workbook.rangeNameError(name)) return false;
+    workbook.setNamedRanges([
+      ...workbook.namedRanges,
+      { name, sheet: workbook.activeSheet, range: grid.selectionRange() },
+    ]);
+    grid.focus();
+    return true;
+  }
+
+  /** The selection's current range, if a grid is showing. */
+  selectionRange(): CellRange | null {
+    return this.#grid?.selectionRange() ?? null;
   }
 
   /**

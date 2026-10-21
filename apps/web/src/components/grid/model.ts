@@ -207,7 +207,7 @@ export class SheetModel {
 
   /** Text (with any line breaks) and alignment the cell shows, or `null` if it shows nothing. */
   getDisplay(row: number, col: number): CellDisplay | null {
-    if (this.isEmpty(row, col)) return null;
+    // An empty cell can still show a value an array formula spilled into it.
     const value = this.getValue(row, col);
     if (value === null || value === '') return null;
     const format = this.effectiveFormat(row, col);

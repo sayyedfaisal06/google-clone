@@ -1,7 +1,8 @@
-import { MAX_ROWS } from '../constants.ts';
+import { MAX_COLUMNS, MAX_ROWS } from '../constants.ts';
 import { rangeOf } from '../selection.ts';
 import type { CellPosition, CellRange } from '../selection.ts';
 import { FUNCTION_NAMES } from './evaluate.ts';
+import { columnLabel } from '../labels.ts';
 import { cellReference } from './references.ts';
 import { tokenize } from './tokenize.ts';
 import type { Token } from './tokenize.ts';
@@ -32,7 +33,15 @@ export function formulaReferences(text: string): TextReference[] {
   const references: TextReference[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    if (token.type === 'columns') {
+    if (token.type === 'rows') {
+      references.push({
+        start: token.start + 1,
+        end: token.end + 1,
+        sheet: token.sheet,
+        range: { top: token.top, bottom: token.bottom, left: 0, right: MAX_COLUMNS - 1 },
+        anchor: { row: token.top, col: 0 },
+      });
+    } else if (token.type === 'columns') {
       references.push({
         start: token.start + 1,
         end: token.end + 1,
@@ -81,6 +90,12 @@ export function referenceTarget(
   return opens ? { start: caret, end: caret } : null;
 }
 
+/** How whole columns or rows are written in a formula: `B:D`, `3:5`. */
+export function lineReferenceText(axis: 'rows' | 'columns', start: number, end: number): string {
+  const [from, to] = [Math.min(start, end), Math.max(start, end)];
+  return axis === 'rows' ? `${from + 1}:${to + 1}` : `${columnLabel(from)}:${columnLabel(to)}`;
+}
+
 /** How a range is written in a formula: `A1`, or `A1:C3`. */
 export function referenceText(range: CellRange): string {
   const first = cellReference(range.top, range.left);
@@ -90,12 +105,14 @@ export function referenceText(range: CellRange): string {
 }
 
 /**
- * Functions whose names start with the word being typed before the caret, and where that word
- * starts. `null` outside a formula, inside a string, or when nothing matches.
+ * Functions (then named ranges, from `rangeNames`) whose names start with the word being typed
+ * before the caret, and where that word starts. `null` outside a formula, inside a string, or
+ * when nothing matches.
  */
 export function functionSuggestions(
   text: string,
   caret: number,
+  rangeNames: readonly string[] = [],
 ): { start: number; names: string[] } | null {
   if (!text.startsWith('=')) return null;
   const before = text.slice(0, caret);
@@ -106,7 +123,9 @@ export function functionSuggestions(
   if (/[\w.$!'"]/.test(text[start - 1]) || /[\w.]/.test(text[caret] ?? '')) return null;
   if (before.slice(0, start).split('"').length % 2 === 0) return null;
   const prefix = match[0].toUpperCase();
-  const names = FUNCTION_NAMES.filter((name) => name.startsWith(prefix));
+  const names = [...FUNCTION_NAMES, ...rangeNames].filter((name) =>
+    name.toUpperCase().startsWith(prefix),
+  );
   return names.length > 0 ? { start, names } : null;
 }
 

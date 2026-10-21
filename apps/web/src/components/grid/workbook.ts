@@ -4,6 +4,14 @@ import { Formula } from './formula/formula.ts';
 import { renameSheetReferences } from './formula/references.ts';
 import { SheetModel } from './model.ts';
 import type { CellChange, Edit } from './model.ts';
+import type { CellRange } from './selection.ts';
+
+/** A name for a range (Data > Named ranges in Sheets), usable in formulas: `=SUM(Sales)`. */
+export interface NamedRange {
+  name: string;
+  sheet: SheetModel;
+  range: CellRange;
+}
 
 /**
  * One undoable step: edits to one or more sheets, applied in order and undone in reverse, and
@@ -16,6 +24,7 @@ export interface Step {
   names?: { sheet: SheetModel; before: string; after: string }[];
   /** The sheet to show on each side of the step. */
   show?: { before: SheetModel; after: SheetModel };
+  namedRanges?: { before: readonly NamedRange[]; after: readonly NamedRange[] };
 }
 
 /**
@@ -27,6 +36,7 @@ export class Workbook {
   /** The grid's default font family, used to fit row heights to text (set by the grid view). */
   fontFamily = 'sans-serif';
   #sheets: readonly SheetModel[] = [];
+  #namedRanges: readonly NamedRange[] = [];
   #activeId = 0;
   #nextId = 1;
   readonly #listeners = new Set<() => void>();
@@ -64,6 +74,35 @@ export class Workbook {
   sheetByName(name: string): SheetModel | undefined {
     const lower = name.toLowerCase();
     return this.#sheets.find((sheet) => sheet.name.toLowerCase() === lower);
+  }
+
+  /** Named ranges, in the order they were made. A new array whenever they change. */
+  get namedRanges(): readonly NamedRange[] {
+    return this.#namedRanges;
+  }
+
+  /** Names are matched case-insensitively, as in Sheets. */
+  namedRange(name: string): NamedRange | undefined {
+    const lower = name.toLowerCase();
+    return this.#namedRanges.find((named) => named.name.toLowerCase() === lower);
+  }
+
+  /** Why `name` can't name a range (other than `except`), or `null` if it can. */
+  rangeNameError(name: string, except?: NamedRange): string | null {
+    if (!/^[A-Za-z_][\w.]*$/.test(name)) {
+      return 'Use letters, digits, _ and ., starting with a letter or _';
+    }
+    if (/^[A-Za-z]{1,3}\d+$/.test(name) || /^(true|false)$/i.test(name)) {
+      return "A name can't look like a cell or a value";
+    }
+    const other = this.namedRange(name);
+    if (other && other !== except) return `"${other.name}" already exists`;
+    return null;
+  }
+
+  /** Replaces the named ranges (undoably); formulas using them recalculate. */
+  setNamedRanges(namedRanges: readonly NamedRange[]) {
+    this.#apply({ edits: [], namedRanges: { before: this.#namedRanges, after: namedRanges } });
   }
 
   /** Adds an empty sheet after the others and shows it (undoably). */
@@ -120,10 +159,15 @@ export class Workbook {
     if (index === -1 || this.#sheets.length === 1) return false;
     const after = this.#sheets.filter((s) => s !== sheet);
     const active = this.activeSheet;
+    const names = this.#namedRanges.filter((named) => named.sheet !== sheet);
     this.#apply({
       edits: this.#rewriteReferences(sheet.name, null, sheet),
       sheets: { before: this.#sheets, after },
       show: { before: active, after: active === sheet ? after[Math.max(0, index - 1)] : active },
+      namedRanges:
+        names.length !== this.#namedRanges.length
+          ? { before: this.#namedRanges, after: names }
+          : undefined,
     });
     return true;
   }
@@ -138,9 +182,9 @@ export class Workbook {
     this.#apply({ edits: [], sheets: { before: this.#sheets, after } });
   }
 
-  /** Applies edits to sheets as one undoable step. */
-  apply(edits: Step['edits']) {
-    if (edits.length > 0) this.#apply({ edits });
+  /** Applies edits to sheets, and any other changes in `extra`, as one undoable step. */
+  apply(edits: Step['edits'], extra: Omit<Step, 'edits'> = {}) {
+    if (edits.length > 0 || Object.keys(extra).length > 0) this.#apply({ edits, ...extra });
   }
 
   /** Reverts the last step and returns it, or `null` if there is nothing to undo. */
@@ -204,17 +248,19 @@ export class Workbook {
       // A new array tells React the tabs changed.
       if (step.names && !step.sheets) this.#sheets = [...this.#sheets];
       if (step.show) this.#activeId = step.show[side].id;
+      if (step.namedRanges) this.#namedRanges = step.namedRanges[side];
     };
     if (side === 'after') writeSheets();
     const edits = side === 'after' ? step.edits : [...step.edits].reverse();
     for (const { sheet, edit } of edits) sheet.write(edit, side);
     if (side === 'before') writeSheets();
     // Cells or sheets moved or were renamed: every formula's dependencies change.
-    if (step.sheets || step.names || step.edits.some(({ edit }) => edit.structure)) {
-      this.engine.rebuild();
-    }
-    for (const sheet of new Set(step.edits.map((e) => e.sheet))) sheet.notify();
-    if (step.sheets || step.names || step.show) this.#notify();
+    const restructured = step.edits.some(({ edit }) => edit.structure);
+    if (step.sheets || step.names || step.namedRanges || restructured) this.engine.rebuild();
+    // Every sheet may show values that changed (formulas read other sheets and names).
+    const touched = step.namedRanges ? this.#sheets : new Set(step.edits.map((e) => e.sheet));
+    for (const sheet of touched) sheet.notify();
+    if (step.sheets || step.names || step.show || step.namedRanges) this.#notify();
   }
 
   #notify() {

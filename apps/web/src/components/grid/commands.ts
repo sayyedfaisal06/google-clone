@@ -4,9 +4,10 @@ import { compactFormat, DECIMAL_FORMATS, decimalsOf } from './format.ts';
 import type { Border, CellBorders, CellFormat } from './format.ts';
 import { Formula } from './formula/formula.ts';
 import { moveReferences, remapFormula, shiftFormula } from './formula/references.ts';
+import { parseInput } from './input.ts';
 import type { Axis, CellChange, CellInput, Edit, FormatChange, SheetModel } from './model.ts';
 import { generalNumber } from './number-text.ts';
-import { containsCell, intersects, unionRange } from './selection.ts';
+import { containsCell, intersects, rangeOf, unionRange } from './selection.ts';
 import type { CellPosition, CellRange } from './selection.ts';
 import { lineMap, mapRange } from './structure.ts';
 import type { StructureChange } from './structure.ts';
@@ -86,6 +87,21 @@ export class EditBuilder {
     }
     return { ...extra, cells, formats };
   }
+}
+
+/**
+ * The edit that sets a cell to what was typed in it. A number format detected from the text ($5,
+ * 12%, a date) applies unless the cell already has a number format; its other formatting stays.
+ */
+export function inputEdit(model: SheetModel, cell: CellPosition, text: string): Edit | null {
+  const current = model.formatAt(cell.row, cell.col);
+  const parsed = parseInput(text, current);
+  const builder = new EditBuilder(model);
+  builder.setInput(cell.row, cell.col, parsed.value);
+  if (parsed.format && (!current?.type || current.type === 'general')) {
+    builder.setFormat(cell.row, cell.col, { ...current, ...parsed.format });
+  }
+  return builder.build({ range: rangeOf(cell) });
 }
 
 export function clearEdit(model: SheetModel, ranges: readonly CellRange[], select: CellRange) {

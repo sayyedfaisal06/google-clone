@@ -38,6 +38,13 @@ export function shiftFormula(text: string, dRow: number, dCol: number): string {
         left < 0 || right >= MAX_COLUMNS
           ? '#REF!'
           : `${source.slice(token.start, token.refStart)}${token.leftAbsolute ? '$' : ''}${columnLabel(left)}:${token.rightAbsolute ? '$' : ''}${columnLabel(right)}`;
+    } else if (token.type === 'rows') {
+      const top = token.topAbsolute ? token.top : token.top + dRow;
+      const bottom = token.bottomAbsolute ? token.bottom : token.bottom + dRow;
+      replacement =
+        top < 0 || bottom >= MAX_ROWS
+          ? '#REF!'
+          : source.slice(token.start, token.refStart) + rowsReference(top, bottom, token);
     }
     if (replacement === null) continue;
     result += source.slice(copied, token.start) + replacement;
@@ -120,6 +127,11 @@ export function remapFormula(
                 ? cellReference(moved, token.col, token.rowAbsolute, token.colAbsolute)
                 : cellReference(token.row, moved, token.rowAbsolute, token.colAbsolute));
       }
+    } else if (token.type === 'rows' && axis === 'rows' && isTarget(token.sheet)) {
+      const span = mapSpan(map, token.top, token.bottom);
+      replacement = span
+        ? source.slice(token.start, token.refStart) + rowsReference(span[0], span[1], token)
+        : '#REF!';
     } else if (token.type === 'columns' && axis === 'columns' && isTarget(token.sheet)) {
       const span = mapSpan(map, token.left, token.right);
       replacement = span
@@ -210,7 +222,12 @@ export function renameSheetReferences(text: string, from: string, to: string | n
   let copied = 0;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    if ((token.type !== 'cell' && token.type !== 'columns') || !token.sheet) continue;
+    if (
+      (token.type !== 'cell' && token.type !== 'columns' && token.type !== 'rows') ||
+      !token.sheet
+    ) {
+      continue;
+    }
     if (token.sheet.toLowerCase() !== from.toLowerCase()) continue;
     const next = tokens[i + 2];
     const isRange =
@@ -223,4 +240,13 @@ export function renameSheetReferences(text: string, from: string, to: string | n
     copied = end;
   }
   return copied === 0 ? text : `=${result}${body.slice(copied)}`;
+}
+
+/** How whole rows are written, keeping `$` where the original had it: `2:5`, `$2:$5`. */
+function rowsReference(
+  top: number,
+  bottom: number,
+  absolute: { topAbsolute: boolean; bottomAbsolute: boolean },
+): string {
+  return `${absolute.topAbsolute ? '$' : ''}${top + 1}:${absolute.bottomAbsolute ? '$' : ''}${bottom + 1}`;
 }

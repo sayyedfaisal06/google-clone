@@ -330,6 +330,30 @@
   }
 }
 
+/* The function argument hint under the cell editor. */
+.hint {
+  position: absolute;
+  z-index: 5;
+  max-width: 360px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+}
+
+.hintSyntax {
+  font-family: var(--font-mono);
+}
+
+.hintDescription {
+  margin-top: var(--space-1);
+  color: var(--color-text-muted);
+}
+
 /* Coloured references in the editor's text (CellEditor.highlight). */
 ::highlight(formula-ref-0) {
   color: var(--grid-ref-0);

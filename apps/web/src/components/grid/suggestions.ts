@@ -1,3 +1,4 @@
+import type { FunctionHelp } from './formula/help.ts';
 import styles from './Grid.module.css';
 
 let nextId = 0;
@@ -111,5 +112,69 @@ export class FunctionSuggestions {
     if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
     else if (bottom > list.scrollTop + list.clientHeight)
       list.scrollTop = bottom - list.clientHeight;
+  }
+}
+
+/**
+ * The argument hint under the cell editor while the caret is inside a function call (as in
+ * Sheets): the function's arguments with the current one in bold, and what it does.
+ */
+export class FunctionHint {
+  readonly #hint: HTMLElement;
+  readonly #editor: HTMLElement;
+
+  constructor(container: HTMLElement, editor: HTMLElement) {
+    const hint = document.createElement('div');
+    hint.id = `function-hint-${nextId++}`;
+    hint.className = styles.hint;
+    hint.setAttribute('role', 'tooltip');
+    hint.hidden = true;
+    container.append(hint);
+    this.#hint = hint;
+    this.#editor = editor;
+  }
+
+  show(name: string, help: FunctionHelp, argument: number) {
+    const current = help.repeats ? Math.min(argument, help.args.length - 1) : argument;
+    const syntax = document.createElement('div');
+    syntax.className = styles.hintSyntax;
+    syntax.append(`${name}(`);
+    help.args.forEach((arg, i) => {
+      if (i > 0) syntax.append(', ');
+      const part = document.createElement(i === current ? 'strong' : 'span');
+      part.textContent = arg;
+      syntax.append(part);
+    });
+    syntax.append(')');
+    const description = document.createElement('div');
+    description.className = styles.hintDescription;
+    description.textContent = help.description;
+    this.#hint.replaceChildren(syntax, description);
+    this.#hint.hidden = false;
+    this.#editor.setAttribute('aria-describedby', this.#hint.id);
+    this.position();
+  }
+
+  /** Under the editor, or above it if there's no room below. */
+  position() {
+    if (this.#hint.hidden) return;
+    const editor = this.#editor;
+    const hint = this.#hint;
+    const below = editor.offsetTop + editor.offsetHeight;
+    const room = (hint.offsetParent as HTMLElement | null)?.clientHeight ?? Infinity;
+    const fitsAbove = editor.offsetTop >= hint.offsetHeight;
+    hint.style.left = `${editor.offsetLeft}px`;
+    hint.style.top = `${below + hint.offsetHeight > room && fitsAbove ? editor.offsetTop - hint.offsetHeight : below}px`;
+  }
+
+  hide() {
+    if (this.#hint.hidden) return;
+    this.#hint.hidden = true;
+    this.#editor.removeAttribute('aria-describedby');
+  }
+
+  destroy() {
+    this.hide();
+    this.#hint.remove();
   }
 }

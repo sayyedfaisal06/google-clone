@@ -3,6 +3,7 @@ import { useId, useSyncExternalStore } from 'react';
 import styles from './App.module.css';
 import { ConditionalFormatPanel } from './components/ConditionalFormatPanel.tsx';
 import { FindReplace } from './components/FindReplace.tsx';
+import { NamedRangesPanel } from './components/NamedRangesPanel.tsx';
 import { FormulaBar } from './components/FormulaBar.tsx';
 import { Grid } from './components/grid/Grid.tsx';
 import { useWorkbook } from './components/grid/workbook-context.ts';
@@ -27,6 +28,7 @@ function App() {
         {panel === 'conditional-formatting' && (
           <ConditionalFormatPanel key={activeSheet.id} sheet={activeSheet} />
         )}
+        {panel === 'named-ranges' && <NamedRangesPanel />}
       </div>
       <SheetTabs
         sheets={sheets}

@@ -9,6 +9,26 @@ export interface Reference {
 }
 
 const VOLATILE = new Set(['NOW', 'TODAY']);
+/** Functions whose result can be several values (an array). */
+const ARRAY_FUNCTIONS = new Set(['ARRAYFORMULA', 'INDEX', 'SPLIT', 'XLOOKUP']);
+/** Functions that return one of their arguments (an array if that is one). */
+const PASS_THROUGH = new Set(['IF', 'IFERROR', 'IFS']);
+
+/** Whether a formula's result can be an array: then it may spill into the cells around it. */
+function mayReturnArray(node: Node): boolean {
+  switch (node.type) {
+    case 'range':
+    case 'array':
+      return true;
+    case 'name':
+      return true;
+    case 'call':
+      if (ARRAY_FUNCTIONS.has(node.name)) return true;
+      return PASS_THROUGH.has(node.name) && node.args.some(mayReturnArray);
+    default:
+      return false;
+  }
+}
 
 /**
  * A formula a cell holds, e.g. `=SUM(A1:A3)`. Parsed once; a formula that doesn't parse
@@ -21,6 +41,10 @@ export class Formula {
   readonly references: Reference[];
   /** Uses NOW() or TODAY(), so it is recalculated on every change. */
   readonly volatile: boolean;
+  /** Named ranges the formula reads (as written). */
+  readonly names: string[];
+  /** Its result can be an array, which spills into the cells next to it. */
+  readonly mayReturnArray: boolean;
 
   constructor(text: string) {
     this.text = text;
@@ -33,6 +57,7 @@ export class Formula {
     this.ast = ast;
 
     const references: Reference[] = [];
+    const names: string[] = [];
     let volatile = false;
     const visit = (node: Node) => {
       switch (node.type) {
@@ -57,10 +82,18 @@ export class Formula {
           if (VOLATILE.has(node.name)) volatile = true;
           node.args.forEach(visit);
           break;
+        case 'array':
+          node.rows.flat().forEach(visit);
+          break;
+        case 'name':
+          names.push(node.name);
+          break;
       }
     };
     visit(ast);
     this.references = references;
     this.volatile = volatile;
+    this.names = names;
+    this.mayReturnArray = mayReturnArray(ast);
   }
 }
