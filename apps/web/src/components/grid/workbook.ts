@@ -7,6 +7,8 @@ import { SheetModel } from './model.ts';
  */
 export class Workbook {
   readonly engine: FormulaEngine;
+  /** The grid's default font family, used to fit row heights to text (set by the grid view). */
+  fontFamily = 'sans-serif';
   #sheets: readonly SheetModel[] = [];
   #activeId = 0;
   #nextId = 1;

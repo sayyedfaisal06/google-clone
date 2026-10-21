@@ -1,14 +1,19 @@
 import { addressRange, parseAddress } from './address.ts';
-import type { CellFormat, FormatType } from './format.ts';
+import type { BorderTarget } from './commands.ts';
+import type { ConditionalFormat } from './conditional.ts';
+import type { Border, CellFormat, FormatType } from './format.ts';
 import type { Direction } from './navigation.ts';
 import type { CellRange } from './selection.ts';
 import type { Workbook } from './workbook.ts';
+
+/** Side panels that can be open next to the grid. */
+export type Panel = 'conditional-formatting';
 
 /** What the toolbar and formula bar show for the current selection. */
 export interface ToolbarState {
   /** A grid is mounted and can take commands. */
   active: boolean;
-  /** Format of the active cell. */
+  /** Format of the active cell (number format and styles). */
   format: CellFormat | undefined;
   /** The current range is (or contains) merged cells. */
   merged: boolean;
@@ -20,6 +25,8 @@ export interface ToolbarState {
   content: string;
   /** A cell is being edited (in the cell or the formula bar). */
   editing: boolean;
+  /** The side panel that is open, if any. */
+  panel: Panel | null;
 }
 
 /** How editing from the formula bar ends: commit and move, commit and stay, or cancel. */
@@ -27,9 +34,14 @@ export type EditEnd = Direction | 'stay' | 'cancel';
 
 /** Commands a mounted grid accepts from the toolbar and formula bar. */
 export interface GridCommands {
-  toolbarState(): Omit<ToolbarState, 'active'>;
+  toolbarState(): Omit<ToolbarState, 'active' | 'panel'>;
   setFormat(type: FormatType): void;
   changeDecimals(delta: 1 | -1): void;
+  /** Sets format properties on the selection; `undefined` values reset them. */
+  setStyle(patch: Partial<CellFormat>): void;
+  setBorders(target: BorderTarget, border: Border | undefined): void;
+  clearFormatting(): void;
+  setConditionalFormats(formats: ConditionalFormat[]): void;
   toggleMerge(): void;
   /** Selects a range (growing the sheet if needed) and scrolls it into view. */
   select(range: CellRange): void;
@@ -49,6 +61,7 @@ const INACTIVE: ToolbarState = {
   address: '',
   content: '',
   editing: false,
+  panel: null,
 };
 
 /**
@@ -59,6 +72,7 @@ export class GridController {
   readonly #workbook: Workbook;
   #grid: GridCommands | null = null;
   #state: ToolbarState = INACTIVE;
+  #panel: Panel | null = null;
   /** Focus the next grid to attach (after going to another sheet). */
   #focusOnAttach = false;
   readonly #listeners = new Set<() => void>();
@@ -85,8 +99,8 @@ export class GridController {
   /** Re-reads the grid's state; listeners are notified only if it changed. */
   refresh() {
     const next: ToolbarState = this.#grid
-      ? { active: true, ...this.#grid.toolbarState() }
-      : INACTIVE;
+      ? { active: true, ...this.#grid.toolbarState(), panel: this.#panel }
+      : { ...INACTIVE, panel: this.#panel };
     if (JSON.stringify(next) === JSON.stringify(this.#state)) return;
     this.#state = next;
     for (const listener of this.#listeners) listener();
@@ -115,9 +129,40 @@ export class GridController {
     this.#grid?.focus();
   }
 
+  setStyle(patch: Partial<CellFormat>) {
+    this.#grid?.setStyle(patch);
+    this.#grid?.focus();
+  }
+
+  setBorders(target: BorderTarget, border: Border | undefined) {
+    this.#grid?.setBorders(target, border);
+    this.#grid?.focus();
+  }
+
+  clearFormatting() {
+    this.#grid?.clearFormatting();
+    this.#grid?.focus();
+  }
+
   toggleMerge() {
     this.#grid?.toggleMerge();
     this.#grid?.focus();
+  }
+
+  openPanel(panel: Panel) {
+    this.#panel = panel;
+    this.refresh();
+  }
+
+  closePanel() {
+    this.#panel = null;
+    this.refresh();
+    this.#grid?.focus();
+  }
+
+  /** Replaces the shown sheet's conditional formatting rules. */
+  setConditionalFormats(formats: ConditionalFormat[]) {
+    this.#grid?.setConditionalFormats(formats);
   }
 
   /**

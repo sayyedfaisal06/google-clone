@@ -13,13 +13,99 @@ export type FormatType =
   | 'time'
   | 'datetime';
 
-export interface CellFormat {
-  type: FormatType;
-  /** Decimal places for number, percent, currency and scientific formats. */
-  decimals?: number;
+export type Alignment = 'left' | 'right' | 'center';
+export type VerticalAlignment = 'top' | 'middle' | 'bottom';
+/** What text too wide for its cell does: spill into empty neighbours, wrap onto more lines, or clip. */
+export type WrapMode = 'overflow' | 'wrap' | 'clip';
+/** Border line styles, as in Sheets: thin/medium/thick are solid lines 1, 2 and 3px wide. */
+export type BorderStyle = 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted' | 'double';
+
+export interface Border {
+  style: BorderStyle;
+  color: string;
 }
 
-export type Alignment = 'left' | 'right' | 'center';
+export interface CellBorders {
+  top?: Border;
+  right?: Border;
+  bottom?: Border;
+  left?: Border;
+}
+
+/**
+ * Everything a cell can be formatted with (like Sheets' "user entered format"). Every property is
+ * optional; absent means the default. Copy, paste, fill and undo carry the whole format.
+ */
+export interface CellFormat {
+  /** Number format; absent is automatic ("general"). */
+  type?: FormatType;
+  /** Decimal places for number, percent, currency and scientific formats. */
+  decimals?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  /** A CSS font family; absent is the grid's font. */
+  fontFamily?: string;
+  /** In CSS px; absent is CELL_FONT_SIZE. */
+  fontSize?: number;
+  /** Text colour (CSS colour). */
+  color?: string;
+  /** Background colour (CSS colour). */
+  fill?: string;
+  /** Absent: text left, numbers right, booleans and errors centred. */
+  align?: Alignment;
+  /** Absent: bottom, as in Sheets. */
+  verticalAlign?: VerticalAlignment;
+  /** Absent: overflow. */
+  wrap?: WrapMode;
+  borders?: CellBorders;
+}
+
+/** The format properties that change how text looks (the ones conditional formatting can set). */
+export type TextStyle = Pick<
+  CellFormat,
+  'bold' | 'italic' | 'underline' | 'strikethrough' | 'color' | 'fill'
+>;
+
+/** Font families offered in the toolbar: the grid's own font, then Sheets' web-safe list. */
+export const FONT_FAMILIES: readonly string[] = [
+  'Arial',
+  'Comic Sans MS',
+  'Courier New',
+  'Georgia',
+  'Impact',
+  'Times New Roman',
+  'Trebuchet MS',
+  'Verdana',
+];
+
+/** Font sizes offered in the toolbar, in CSS px. */
+export const FONT_SIZES: readonly number[] = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 30, 36];
+
+/** A format with `undefined` and empty properties dropped, or `undefined` if nothing is left. */
+export function compactFormat(format: CellFormat | undefined): CellFormat | undefined {
+  if (!format) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(format)) {
+    if (value === undefined || value === false) continue;
+    if (key === 'type' && value === 'general') continue;
+    if (key === 'borders') {
+      const borders = Object.fromEntries(
+        Object.entries(value as CellBorders).filter(([, border]) => border !== undefined),
+      );
+      if (Object.keys(borders).length > 0) result.borders = borders;
+      continue;
+    }
+    result[key] = value;
+  }
+  return Object.keys(result).length > 0 ? (result as CellFormat) : undefined;
+}
+
+/** The number format part of a format (what decides how a value is written). */
+export function numberFormat(format: CellFormat | undefined): CellFormat | undefined {
+  return format?.type ? { type: format.type, decimals: format.decimals } : undefined;
+}
 
 const DEFAULT_DECIMALS: Partial<Record<FormatType, number>> = {
   number: 2,
@@ -73,7 +159,7 @@ function serialParts(serial: number) {
 }
 
 export function decimalsOf(format: CellFormat): number {
-  return format.decimals ?? DEFAULT_DECIMALS[format.type] ?? 0;
+  return format.decimals ?? (format.type ? DEFAULT_DECIMALS[format.type] : undefined) ?? 0;
 }
 
 /** The text a cell shows for a computed value in a given format. */
@@ -87,7 +173,7 @@ export function formatValue(value: Value, format: CellFormat | undefined): strin
 
 export function formatNumber(n: number, format: CellFormat | undefined): string {
   if (!Number.isFinite(n)) return '#NUM!';
-  if (!format) return generalNumber(n);
+  if (!format?.type) return generalNumber(n);
   const decimals = decimalsOf(format);
   switch (format.type) {
     case 'number':

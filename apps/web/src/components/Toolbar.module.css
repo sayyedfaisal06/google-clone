@@ -3,12 +3,15 @@
   align-items: center;
   gap: var(--space-1);
   padding-inline: var(--space-4);
+  overflow-x: auto;
+  scrollbar-width: thin;
   background: var(--color-bg-muted);
   border-bottom: 1px solid var(--color-border);
 }
 
 .button,
 .select {
+  flex-shrink: 0;
   height: 32px;
   border: 0;
   border-radius: var(--radius-md);
@@ -30,6 +33,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 2px;
   min-width: 32px;
   padding: 0 var(--space-2);
   font-weight: var(--weight-medium);
@@ -48,9 +52,146 @@
   padding: 0 var(--space-2);
 }
 
+.fontFamily {
+  width: 128px;
+}
+
+.fontSize {
+  flex-shrink: 0;
+  width: 40px;
+  height: 28px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-md);
+  text-align: center;
+}
+
+.bold {
+  font-weight: 700;
+}
+
+.italic {
+  font-style: italic;
+  font-family: Georgia, serif;
+}
+
+.strikethrough {
+  text-decoration: line-through;
+}
+
+.underline {
+  text-decoration: underline;
+}
+
+.chevron {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
 .divider {
+  flex-shrink: 0;
   width: 1px;
   height: 20px;
   margin-inline: var(--space-1);
   background: var(--color-border-strong);
+}
+
+/* Menus opened from the toolbar (top layer, placed under their button by ToolbarPopover). */
+.popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  box-shadow: var(--shadow-lg);
+}
+
+.palette {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.menuButton {
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-align: left;
+
+  &:hover {
+    background: var(--color-bg-muted);
+  }
+}
+
+.swatches {
+  display: grid;
+  gap: 3px;
+}
+
+.swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgb(0 0 0 / 0.15);
+  border-radius: 50%;
+
+  &:hover,
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+
+  &[aria-selected='true'] {
+    box-shadow: inset 0 0 0 2px var(--color-bg);
+  }
+}
+
+.custom {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+
+  & input {
+    width: 32px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--color-border);
+    background: transparent;
+  }
+}
+
+.borders {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.borderTargets {
+  display: grid;
+  grid-template-columns: repeat(5, auto);
+  gap: 2px;
+}
+
+.borderOptions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.choices {
+  display: flex;
+  gap: 2px;
 }

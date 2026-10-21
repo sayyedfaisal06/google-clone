@@ -1,4 +1,5 @@
 import { MAX_COLUMNS, MAX_ROWS } from '../constants.ts';
+import { numberFormat } from '../format.ts';
 import type { CellFormat } from '../format.ts';
 import type { SheetModel } from '../model.ts';
 import type { CellRange } from '../selection.ts';
@@ -90,6 +91,11 @@ export class FormulaEngine {
     const input = sheet.getInput(row, col);
     if (!(input instanceof Formula) || depth > 10) return undefined;
     return this.#inferFormat(input.ast, sheet, depth);
+  }
+
+  /** Evaluates a formula that isn't in a cell (a conditional formatting rule) on `sheet`. */
+  evaluateFormula(sheet: SheetModel, formula: Formula): Value {
+    return scalar(evaluate(formula.ast, this.#context(sheet)));
   }
 
   /** Call after cells' contents change: re-registers their dependencies and invalidates dependents. */
@@ -291,7 +297,8 @@ export class FormulaEngine {
         const target = this.#resolve(sheet, node.sheet);
         const row = node.type === 'cell' ? node.row : node.top;
         const col = node.type === 'cell' ? node.col : node.left;
-        return target?.effectiveFormat(row, col, depth + 1);
+        // Only the number format carries over (not bold, colours, …).
+        return numberFormat(target?.effectiveFormat(row, col, depth + 1));
       }
       case 'unary':
         return this.#inferFormat(node.operand, sheet, depth);

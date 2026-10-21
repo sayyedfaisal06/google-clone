@@ -1,3 +1,4 @@
+import type { CellFormat } from './format.ts';
 import type { CellPosition } from './selection.ts';
 
 /** `enter`: typing replaced the cell, arrow keys commit. `edit`: caret editing, arrows move the caret. */
@@ -34,6 +35,17 @@ export class CellEditor {
     if (text === undefined) return;
     this.element.textContent = text;
     this.setCaret(text.length);
+  }
+
+  /** Shows the text as the cell does: its font, colour, underline/strikethrough and fill. */
+  applyFormat(font: string, format: CellFormat | undefined) {
+    const { style } = this.element;
+    style.font = font;
+    style.lineHeight = '1.2';
+    const decoration = [format?.underline && 'underline', format?.strikethrough && 'line-through'];
+    style.textDecoration = decoration.filter(Boolean).join(' ');
+    style.color = format?.color ?? '';
+    style.background = format?.fill ?? '';
   }
 
   get text(): string {
@@ -139,6 +151,9 @@ export class CellEditor {
       'left',
       'top',
       'width',
+      'text-decoration',
+      'color',
+      'background',
       'min-width',
       'min-height',
       'max-width',

@@ -1,8 +1,11 @@
 import { GridMirror } from './a11y.ts';
 import { CellEditor } from './cell-editor.ts';
 import { parseHtmlTable, parseTsv, toHtml, toTsv } from './clipboard.ts';
+import { ConditionalStyles } from './conditional.ts';
+import type { ConditionalFormat } from './conditional.ts';
 import {
   adjustDecimals,
+  borderEdit,
   clearEdit,
   EditBuilder,
   fillDownTarget,
@@ -11,9 +14,10 @@ import {
   hideRowsEdit,
   mergeEdit,
   pasteEdit,
+  styleEdit,
   unmergeEdit,
 } from './commands.ts';
-import type { PasteSource } from './commands.ts';
+import type { BorderTarget, PasteSource } from './commands.ts';
 import {
   CELL_FONT_SIZE,
   CELL_H_INSET,
@@ -34,7 +38,7 @@ import type { MenuItem } from './context-menu.ts';
 import { GridControls } from './controls.ts';
 import { formatAddress } from './address.ts';
 import type { EditEnd, GridCommands, GridController } from './controller.ts';
-import type { CellFormat, FormatType } from './format.ts';
+import type { Border, CellFormat, FormatType } from './format.ts';
 import {
   formulaReferences,
   functionSuggestions,
@@ -77,7 +81,7 @@ import {
 } from './selection.ts';
 import type { CellPosition, CellRange, Selection } from './selection.ts';
 import { FunctionSuggestions } from './suggestions.ts';
-import { TextMeasurer } from './text.ts';
+import { cellFont, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
 
 // Platform is decided from the user agent, as Sheets does.
@@ -173,13 +177,13 @@ export class GridView implements GridCommands {
   readonly #cellFont: string;
   readonly #headerFont: string;
   readonly #headerSelectedFont: string;
-  readonly #cellMeasurer: TextMeasurer;
   readonly #overlays: SelectionOverlays;
   readonly #controls: GridControls;
   readonly #editor: CellEditor;
   readonly #mirror: GridMirror;
   readonly #menu: ContextMenu;
   readonly #suggestions: FunctionSuggestions;
+  readonly #conditional: ConditionalStyles;
   readonly #resizeObserver: ResizeObserver;
   readonly #listeners = new AbortController();
   readonly #unsubscribe: () => void;
@@ -233,12 +237,13 @@ export class GridView implements GridCommands {
     this.#cellFont = `${CELL_FONT_SIZE}px ${font}`;
     this.#headerFont = `${HEADER_FONT_SIZE}px ${font}`;
     this.#headerSelectedFont = `600 ${HEADER_FONT_SIZE}px ${font}`;
-    this.#cellMeasurer = new TextMeasurer(this.#cellFont);
+    model.workbook.fontFamily = font;
     this.#overlays = new SelectionOverlays(elements.overlay);
     this.#controls = new GridControls(elements.controls);
     this.#editor = new CellEditor(elements.editor);
     this.#mirror = new GridMirror(elements.mirror, elements.announcer);
     this.#menu = new ContextMenu(elements.container, () => this.focus());
+    this.#conditional = new ConditionalStyles(model);
     this.#suggestions = new FunctionSuggestions(elements.container, elements.editor, (name) =>
       this.#acceptSuggestion(name),
     );
@@ -373,12 +378,41 @@ export class GridView implements GridCommands {
     return this.#elements.container.contains(element);
   }
 
+  /** Sets the number format, keeping the rest of each cell's format. */
   setFormat(type: FormatType) {
     this.#apply(
-      formatEdit(this.#model, this.#selection.ranges, () =>
-        type === 'general' ? undefined : { type },
-      ),
+      styleEdit(this.#model, this.#selection.ranges, {
+        type: type === 'general' ? undefined : type,
+        decimals: undefined,
+      }),
     );
+  }
+
+  setStyle(patch: Partial<CellFormat>) {
+    this.#apply(styleEdit(this.#model, this.#selection.ranges, patch));
+  }
+
+  setBorders(target: BorderTarget, border: Border | undefined) {
+    this.#apply(borderEdit(this.#model, this.#selection.ranges, target, border));
+  }
+
+  /** Replaces the sheet's conditional formatting rules (undoably). */
+  setConditionalFormats(formats: ConditionalFormat[]) {
+    const before = [...this.#model.conditionalFormats];
+    this.#apply({ conditionalFormats: { before, after: formats } });
+  }
+
+  /** Removes all formatting (number formats too) from the selection, as Ctrl+\ in Sheets. */
+  clearFormatting() {
+    this.#apply(formatEdit(this.#model, this.#selection.ranges, () => undefined));
+  }
+
+  /** Turns a text style on for the selection, or off if the active cell has it (as Sheets' buttons). */
+  #toggleStyle(key: 'bold' | 'italic' | 'underline' | 'strikethrough') {
+    const { active } = this.#selection;
+    this.setStyle({
+      [key]: this.#model.formatAt(active.row, active.col)?.[key] ? undefined : true,
+    });
   }
 
   changeDecimals(delta: 1 | -1) {
@@ -431,6 +465,7 @@ export class GridView implements GridCommands {
   // Rendering and scrolling
 
   #onModelChange = () => {
+    this.#conditional.clear();
     this.#syncSpacer();
     this.#updateLabel();
     this.#controller?.refresh();
@@ -516,10 +551,10 @@ export class GridView implements GridCommands {
       editing: this.#editor.cell,
       selection: this.#selection,
       theme: this.#theme,
-      cellFont: this.#cellFont,
+      style: this.#style,
+      fontFamily: this.#theme.fontFamily,
       headerFont: this.#headerFont,
       headerSelectedFont: this.#headerSelectedFont,
-      cellMeasurer: this.#cellMeasurer,
     });
     this.#overlays.update(layout, {
       selection: this.#selection,
@@ -539,6 +574,13 @@ export class GridView implements GridCommands {
   }
 
   #display = (row: number, col: number) => this.#model.getDisplay(row, col);
+
+  /** A cell's format as drawn: its own, with conditional formatting over it. */
+  #style = (row: number, col: number): CellFormat | undefined => {
+    const own = this.#model.formatAt(row, col);
+    const conditional = this.#conditional.styleAt(row, col);
+    return conditional ? { ...own, ...conditional } : own;
+  };
 
   #layout(): GridLayout {
     const model = this.#model;
@@ -1294,6 +1336,34 @@ export class GridView implements GridCommands {
       this.#apply(formatEdit(this.#model, this.#selection.ranges, () => format));
       return;
     }
+    // Text styles and alignment, as in Sheets.
+    const strikethrough = IS_MAC
+      ? event.metaKey && shiftKey && code === 'KeyX'
+      : altKey && shiftKey && code === 'Digit5';
+    if (strikethrough) {
+      event.preventDefault();
+      this.#toggleStyle('strikethrough');
+      return;
+    }
+    if (shortcut && !altKey) {
+      const style = { KeyB: 'bold', KeyI: 'italic', KeyU: 'underline' } as const;
+      const align = { KeyL: 'left', KeyE: 'center', KeyR: 'right' } as const;
+      if (!shiftKey && code in style) {
+        event.preventDefault();
+        this.#toggleStyle(style[code as keyof typeof style]);
+        return;
+      }
+      if (shiftKey && code in align) {
+        event.preventDefault();
+        this.setStyle({ align: align[code as keyof typeof align] });
+        return;
+      }
+      if (code === 'Backslash') {
+        event.preventDefault();
+        this.clearFormatting();
+        return;
+      }
+    }
     if (shortcut && code === 'Digit9' && (altKey || shiftKey)) {
       event.preventDefault();
       if (altKey) this.hideRows();
@@ -1571,6 +1641,8 @@ export class GridView implements GridCommands {
       editor.setText(barText);
     }
     editor.element.inputMode = '';
+    const format = model.formatAt(cell.row, cell.col);
+    editor.applyFormat(cellFont(format, this.#theme.fontFamily), format);
     this.#placeEditor(this.#layout());
     this.#updateFormulaAssist();
     this.#updateLabel();
@@ -1822,7 +1894,11 @@ export class GridView implements GridCommands {
       const column = { top: 0, bottom: model.rowCount - 1, left: i, right: i };
       for (const [row, col] of model.cellsIn(column)) {
         const text = model.getDisplay(row, col)?.text;
-        if (text) widest = Math.max(widest, this.#cellMeasurer.width(text));
+        if (!text) continue;
+        const font = cellFont(model.formatAt(row, col), this.#theme.fontFamily);
+        for (const line of textLines(text, font, null)) {
+          widest = Math.max(widest, textWidth(line, font));
+        }
       }
       return widest === 0
         ? undefined

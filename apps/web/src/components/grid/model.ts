@@ -1,17 +1,21 @@
 import {
+  CELL_FONT_SIZE,
+  CELL_H_INSET,
+  CELL_PADDING,
+  DEFAULT_COLUMN_WIDTH,
+  DEFAULT_ROW_HEIGHT,
   MAX_COLUMNS,
   MAX_HISTORY,
   MAX_ROWS,
-  DEFAULT_COLUMN_WIDTH,
-  DEFAULT_ROW_HEIGHT,
 } from './constants.ts';
-import { alignmentOf, formatValue } from './format.ts';
+import { alignmentOf, formatValue, numberFormat } from './format.ts';
+import type { ConditionalFormat } from './conditional.ts';
 import type { Alignment, CellFormat } from './format.ts';
 import type { Formula } from './formula/formula.ts';
 import type { Value } from './formula/values.ts';
 import type { CellRange, Selection } from './selection.ts';
 import { AxisSizes } from './sizes.ts';
-import { singleLine } from './text.ts';
+import { cellFont, cellText, fontSizeOf, LINE_HEIGHT, textLines } from './text.ts';
 import type { Workbook } from './workbook.ts';
 
 export type Axis = 'rows' | 'columns';
@@ -54,6 +58,7 @@ export interface Edit {
   sizes?: SizeChange[];
   hidden?: HiddenChange[];
   merges?: { before: CellRange[]; after: CellRange[] };
+  conditionalFormats?: { before: ConditionalFormat[]; after: ConditionalFormat[] };
   /** Range to select when the step is undone or redone. */
   range?: CellRange;
 }
@@ -93,8 +98,11 @@ export class SheetModel {
   readonly #cells = new Map<number, Map<number, CellInput>>();
   readonly #formats = new Map<number, Map<number, CellFormat>>();
   readonly #sizes: Record<Axis, Map<number, number>> = { rows: new Map(), columns: new Map() };
+  /** Heights rows need for their text (bigger fonts, line breaks, wrapping), where over the default. */
+  readonly #autoHeights = new Map<number, number>();
   readonly #hidden = new Set<number>();
   #merges: CellRange[] = [];
+  #conditionalFormats: ConditionalFormat[] = [];
   readonly #undo: Edit[] = [];
   readonly #redo: Edit[] = [];
   readonly #listeners = new Set<() => void>();
@@ -107,10 +115,11 @@ export class SheetModel {
     this.name = name;
   }
 
-  /** Row heights; hidden rows have height 0. */
+  /** Row heights: set by hand, else fitted to the text; hidden rows have height 0. */
   get rows(): AxisSizes {
     if (!this.#rows) {
-      const overrides = new Map(this.#sizes.rows);
+      const overrides = new Map(this.#autoHeights);
+      for (const [row, size] of this.#sizes.rows) overrides.set(row, size);
       for (const row of this.#hidden) overrides.set(row, 0);
       this.#rows = new AxisSizes(this.rowCount, this.defaultRowHeight, overrides);
     }
@@ -140,19 +149,26 @@ export class SheetModel {
     return this.#formats.get(row)?.get(col);
   }
 
-  /** The format the cell is shown in: its own, or for a formula one inferred from what it reads. */
+  /**
+   * The format the cell is shown in: its own, where a formula without a number format of its own
+   * takes the one inferred from what it reads.
+   */
   effectiveFormat(row: number, col: number, depth = 0): CellFormat | undefined {
-    return this.formatAt(row, col) ?? this.workbook.engine.format(this, row, col, depth);
+    const own = this.formatAt(row, col);
+    if (own?.type) return own;
+    const inferred = numberFormat(this.workbook.engine.format(this, row, col, depth));
+    return inferred ? { ...own, ...inferred } : own;
   }
 
-  /** Text and alignment the cell shows, or `null` if it shows nothing. */
+  /** Text (with any line breaks) and alignment the cell shows, or `null` if it shows nothing. */
   getDisplay(row: number, col: number): CellDisplay | null {
     if (this.isEmpty(row, col)) return null;
     const value = this.getValue(row, col);
     if (value === null || value === '') return null;
+    const format = this.effectiveFormat(row, col);
     return {
-      text: singleLine(formatValue(value, this.effectiveFormat(row, col))),
-      align: alignmentOf(value),
+      text: cellText(formatValue(value, format)),
+      align: format?.align ?? alignmentOf(value),
     };
   }
 
@@ -201,6 +217,11 @@ export class SheetModel {
 
   get merges(): readonly CellRange[] {
     return this.#merges;
+  }
+
+  /** Conditional formatting rules, in the order they're checked. */
+  get conditionalFormats(): readonly ConditionalFormat[] {
+    return this.#conditionalFormats;
   }
 
   mergeAt(row: number, col: number): CellRange | null {
@@ -270,13 +291,19 @@ export class SheetModel {
   }
 
   #write(edit: Edit, side: 'before' | 'after') {
+    // Rows whose text may now need a different height.
+    const refit = new Set<number>();
     for (const change of edit.cells ?? []) {
       setIn(this.#cells, change.row, change.col, change[side] ?? undefined);
+      refit.add(change.row);
     }
     for (const change of edit.formats ?? []) {
       setIn(this.#formats, change.row, change.col, change[side]);
+      refit.add(change.row);
     }
+    const resizedColumns = new Set<number>();
     for (const change of edit.sizes ?? []) {
+      if (change.axis === 'columns') resizedColumns.add(change.index);
       const value = change[side];
       if (value === undefined) this.#sizes[change.axis].delete(change.index);
       else this.#sizes[change.axis].set(change.index, value);
@@ -289,12 +316,57 @@ export class SheetModel {
       this.#rows = null;
     }
     if (edit.merges) this.#merges = edit.merges[side];
+    if (edit.conditionalFormats) this.#conditionalFormats = edit.conditionalFormats[side];
     if (edit.cells?.length) {
       this.workbook.engine.cellsChanged(
         this,
         edit.cells.map((change) => [change.row, change.col]),
       );
     }
+    // Wrapped text in a resized column re-wraps.
+    if (resizedColumns.size > 0) {
+      for (const [row, cols] of this.#formats) {
+        for (const [col, format] of cols) {
+          if (format.wrap === 'wrap' && resizedColumns.has(col)) refit.add(row);
+        }
+      }
+    }
+    this.#fitRows(refit);
+  }
+
+  /** Updates the fitted heights of `rows`. */
+  #fitRows(rows: Iterable<number>) {
+    for (const row of rows) {
+      const height = this.#fittedHeight(row);
+      if (height === this.#autoHeights.get(row)) continue;
+      if (height === undefined) this.#autoHeights.delete(row);
+      else this.#autoHeights.set(row, height);
+      this.#rows = null;
+    }
+  }
+
+  /** The height a row's text needs, if more than the default (merged cells don't count, as in Sheets). */
+  #fittedHeight(row: number): number | undefined {
+    const cells = this.#cells.get(row);
+    if (!cells) return undefined;
+    const formats = this.#formats.get(row);
+    let needed = 0;
+    for (const col of cells.keys()) {
+      const format = formats?.get(col);
+      const size = fontSizeOf(format);
+      const wrap = format?.wrap === 'wrap';
+      const display = this.getDisplay(row, col);
+      // One line in the default font fits the default height.
+      if (!display || (size <= CELL_FONT_SIZE && !wrap && !display.text.includes('\n'))) continue;
+      if (this.mergeAt(row, col)) continue;
+      const width = wrap ? this.columns.size(col) - CELL_H_INSET : null;
+      const lines = textLines(display.text, cellFont(format, this.workbook.fontFamily), width);
+      needed = Math.max(
+        needed,
+        Math.ceil(lines.length * size * LINE_HEIGHT + CELL_PADDING.top + CELL_PADDING.bottom + 1),
+      );
+    }
+    return needed > this.defaultRowHeight ? needed : undefined;
   }
 
   #notify() {

@@ -1,7 +1,7 @@
 import { MAX_CLIPBOARD_CELLS } from './constants.ts';
 import { fillLine } from './fill.ts';
-import { DECIMAL_FORMATS, decimalsOf } from './format.ts';
-import type { CellFormat } from './format.ts';
+import { compactFormat, DECIMAL_FORMATS, decimalsOf } from './format.ts';
+import type { Border, CellBorders, CellFormat } from './format.ts';
 import { Formula } from './formula/formula.ts';
 import { shiftFormula } from './formula/references.ts';
 import type { CellChange, CellInput, Edit, FormatChange, SheetModel } from './model.ts';
@@ -22,7 +22,16 @@ export function sameInput(a: CellInput | null, b: CellInput | null): boolean {
 }
 
 export function sameFormat(a: CellFormat | undefined, b: CellFormat | undefined): boolean {
-  return a?.type === b?.type && a?.decimals === b?.decimals;
+  return formatKey(a) === formatKey(b);
+}
+
+/** A format as text with its keys in order, so equal formats give equal keys. */
+function formatKey(format: CellFormat | undefined): string {
+  return JSON.stringify(compactFormat(format) ?? null, (_key, value: unknown) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : value,
+  );
 }
 
 /** A formula with its relative references moved; other inputs unchanged. */
@@ -46,12 +55,18 @@ export class EditBuilder {
     this.#cells.set(key, { row, col, before, after: input });
   }
 
+  /** The cell's format as this edit leaves it so far. */
+  currentFormat(row: number, col: number): CellFormat | undefined {
+    const pending = this.#formats.get(`${row}:${col}`);
+    return pending ? pending.after : this.#model.formatAt(row, col);
+  }
+
   setFormat(row: number, col: number, format: CellFormat | undefined) {
     const key = `${row}:${col}`;
     const before = this.#formats.has(key)
       ? this.#formats.get(key)?.before
       : this.#model.formatAt(row, col);
-    this.#formats.set(key, { row, col, before, after: format });
+    this.#formats.set(key, { row, col, before, after: compactFormat(format) });
   }
 
   build(extra: Omit<Edit, 'cells' | 'formats'> = {}): Edit | null {
@@ -236,6 +251,91 @@ export function formatEdit(
   return builder.build();
 }
 
+/** Sets format properties on every cell in `ranges`; `undefined` values reset them. */
+export function styleEdit(
+  model: SheetModel,
+  ranges: readonly CellRange[],
+  patch: Partial<CellFormat>,
+): Edit | null {
+  return formatEdit(model, ranges, (format) => ({ ...format, ...patch }));
+}
+
+/** Which edges of a range the border menu applies to, as in Sheets ('none' clears them all). */
+export type BorderTarget =
+  | 'all'
+  | 'inner'
+  | 'horizontal'
+  | 'vertical'
+  | 'outer'
+  | 'left'
+  | 'top'
+  | 'right'
+  | 'bottom'
+  | 'none';
+
+type Side = keyof CellBorders;
+const OPPOSITE: Record<Side, Side> = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' };
+const STEP: Record<Side, [number, number]> = {
+  top: [-1, 0],
+  bottom: [1, 0],
+  left: [0, -1],
+  right: [0, 1],
+};
+
+/**
+ * Sets (or with `undefined`, clears) the borders `target` picks out in each range. Inner edges are
+ * set on the cells on both sides; on the outline, the facing border of the cell outside the range
+ * is cleared so the new one shows.
+ */
+export function borderEdit(
+  model: SheetModel,
+  ranges: readonly CellRange[],
+  target: BorderTarget,
+  border: Border | undefined,
+): Edit | null {
+  const builder = new EditBuilder(model);
+  const setSide = (row: number, col: number, side: Side, value: Border | undefined) => {
+    if (row < 0 || col < 0 || row >= model.rowCount || col >= model.columnCount) return;
+    const format = builder.currentFormat(row, col);
+    if (!value && !format?.borders?.[side]) return;
+    builder.setFormat(row, col, { ...format, borders: { ...format?.borders, [side]: value } });
+  };
+  let cells = 0;
+  for (const range of ranges) {
+    for (let row = range.top; row <= range.bottom; row++) {
+      for (let col = range.left; col <= range.right; col++) {
+        if (++cells > MAX_CLIPBOARD_CELLS) return builder.build();
+        for (const side of ['top', 'right', 'bottom', 'left'] as const) {
+          const outline =
+            side === 'top'
+              ? row === range.top
+              : side === 'bottom'
+                ? row === range.bottom
+                : side === 'left'
+                  ? col === range.left
+                  : col === range.right;
+          const across = side === 'top' || side === 'bottom';
+          const applies =
+            target === 'all' ||
+            target === 'none' ||
+            (outline
+              ? target === 'outer' || target === side
+              : target === 'inner' ||
+                (target === 'horizontal' && across) ||
+                (target === 'vertical' && !across));
+          if (!applies) continue;
+          setSide(row, col, side, border);
+          if (outline) {
+            const [dRow, dCol] = STEP[side];
+            setSide(row + dRow, col + dCol, OPPOSITE[side], undefined);
+          }
+        }
+      }
+    }
+  }
+  return builder.build();
+}
+
 /** Decimal places one more or fewer; a cell without a fixed-decimal format starts from what it shows. */
 export function adjustDecimals(
   format: CellFormat | undefined,
@@ -243,11 +343,11 @@ export function adjustDecimals(
   delta: number,
 ): CellFormat {
   const clamp = (n: number) => Math.min(10, Math.max(0, n));
-  if (format && DECIMAL_FORMATS.includes(format.type)) {
+  if (format?.type && DECIMAL_FORMATS.includes(format.type)) {
     return { ...format, decimals: clamp(decimalsOf(format) + delta) };
   }
   const shown = typeof value === 'number' ? (generalNumber(value).split('.')[1]?.length ?? 0) : 0;
-  return { type: 'number', decimals: clamp(shown + delta) };
+  return { ...format, type: 'number', decimals: clamp(shown + delta) };
 }
 
 /** Merges `range` into one cell, keeping only the top-left value (as Sheets does). */

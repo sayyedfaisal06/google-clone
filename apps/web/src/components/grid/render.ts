@@ -1,17 +1,16 @@
 import {
-  CELL_FONT_SIZE,
   CELL_H_INSET,
   CELL_PADDING,
   HEADER_HEIGHT,
   HEADER_WIDTH,
   MAX_SPILL_COLUMNS,
 } from './constants.ts';
-import type { Alignment } from './format.ts';
+import type { Alignment, Border, CellFormat } from './format.ts';
 import { columnLabel } from './labels.ts';
 import type { GridLayout, Pane } from './layout.ts';
 import type { Axis, CellDisplay } from './model.ts';
 import type { CellPosition, CellRange, Selection } from './selection.ts';
-import type { TextMeasurer } from './text.ts';
+import { BASELINE, cellFont, fontSizeOf, LINE_HEIGHT, textLines, textWidth } from './text.ts';
 import type { GridTheme } from './types.ts';
 
 /*
@@ -20,13 +19,12 @@ import type { GridTheme } from './types.ts';
  * - Device px: rects and lines, drawn with an identity transform and snapped to whole pixels so
  *   1px gridlines stay crisp. A gridline occupies the last device pixel(s) before its boundary,
  *   i.e. inside the row above / the column to the left.
+ *
+ * Layers within the cells, as in Sheets: backgrounds, gridlines, borders, text.
  */
 
 /** Gridline width in CSS px, which cell content loses at its right and bottom edges. */
 const GRIDLINE = 1;
-const LINE_HEIGHT = CELL_FONT_SIZE * 1.2;
-/** Distance from the top of a text line to its baseline. */
-const BASELINE = CELL_FONT_SIZE * 0.96;
 /** Width of the line between frozen and scrolling rows/columns, in CSS px. */
 const FREEZE_LINE = 2;
 /** Size of the triangles marking hidden rows in the row headers. */
@@ -37,6 +35,8 @@ export interface PaintInput {
   dpr: number;
   layout: GridLayout;
   display: (row: number, col: number) => CellDisplay | null;
+  /** A cell's format as drawn (with conditional formatting applied): fill, borders and font. */
+  style: (row: number, col: number) => CellFormat | undefined;
   merges: readonly CellRange[];
   hiddenRows: ReadonlySet<number>;
   /**
@@ -47,10 +47,10 @@ export interface PaintInput {
   /** Used to highlight the headers of selected rows/columns. */
   selection: Selection;
   theme: GridTheme;
-  cellFont: string;
+  /** Font family of cells without one of their own. */
+  fontFamily: string;
   headerFont: string;
   headerSelectedFont: string;
-  cellMeasurer: TextMeasurer;
 }
 
 interface Rect {
@@ -60,10 +60,17 @@ interface Rect {
   height: number;
 }
 
+/** One line of text to draw, at its baseline. */
 interface TextRun {
   text: string;
   x: number;
   y: number;
+  width: number;
+  font: string;
+  size: number;
+  color: string;
+  underline: boolean;
+  strikethrough: boolean;
   clip: Rect | null;
 }
 
@@ -87,6 +94,10 @@ function edges(start: number, end: number, position: (index: number) => number):
   const result: number[] = [];
   for (let i = start; i <= end; i++) result.push(position(i));
   return result;
+}
+
+function findMerge(merges: readonly CellRange[], row: number, col: number): CellRange | undefined {
+  return merges.find((m) => row >= m.top && row <= m.bottom && col >= m.left && col <= m.right);
 }
 
 function paintCells(input: PaintInput, pane: Pane) {
@@ -127,8 +138,9 @@ function paintCells(input: PaintInput, pane: Pane) {
         m.left <= visible.right &&
         m.right >= visible.left,
     );
-    const mergeAt = (row: number, col: number) =>
-      merges.find((m) => row >= m.top && row <= m.bottom && col >= m.left && col <= m.right);
+    const mergeAt = (row: number, col: number) => findMerge(merges, row, col);
+
+    paintFills(input, pane, rowEdges, colEdges, merges);
 
     // Lay out text first: overflowing text hides the gridlines it covers.
     const runs: TextRun[] = [];
@@ -186,27 +198,245 @@ function paintCells(input: PaintInput, pane: Pane) {
     ctx.strokeStyle = theme.gridLine;
     ctx.stroke(gridlines);
 
-    paintText(ctx, dpr, runs, input.cellFont, theme.text);
+    paintBorders(input, pane);
+    paintText(ctx, dpr, runs);
   }
   ctx.restore();
 }
 
-/** x for text of `textWidth` in a region, per alignment (centred text doesn't spill). */
+/**
+ * Cell backgrounds. Each is extended up and left over the gridlines before it (gridlines sit in the
+ * last pixel of the previous row/column), and gridlines are drawn on top, as in Sheets.
+ */
+function paintFills(
+  input: PaintInput,
+  pane: Pane,
+  rowEdges: number[],
+  colEdges: number[],
+  merges: readonly CellRange[],
+) {
+  const { ctx, dpr, layout } = input;
+  const px = (cssPx: number) => Math.round(cssPx * dpr);
+  const lineWidth = Math.max(1, Math.round(dpr));
+  const fill = (color: string, left: number, top: number, right: number, bottom: number) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(
+      px(left) - lineWidth,
+      px(top) - lineWidth,
+      px(right) - px(left) + lineWidth,
+      px(bottom) - px(top) + lineWidth,
+    );
+  };
+  for (let r = pane.rowStart; r < pane.rowEnd; r++) {
+    const i = r - pane.rowStart;
+    if (rowEdges[i + 1] === rowEdges[i]) continue;
+    for (let c = pane.colStart; c < pane.colEnd; c++) {
+      if (findMerge(merges, r, c)) continue;
+      const color = input.style(r, c)?.fill;
+      const j = c - pane.colStart;
+      if (color) fill(color, colEdges[j], rowEdges[i], colEdges[j + 1], rowEdges[i + 1]);
+    }
+  }
+  for (const merge of merges) {
+    const color = input.style(merge.top, merge.left)?.fill;
+    if (!color) continue;
+    fill(
+      color,
+      layout.paneX(merge.left, pane.scrolledX),
+      layout.paneY(merge.top, pane.scrolledY),
+      layout.paneX(merge.right + 1, pane.scrolledX),
+      layout.paneY(merge.bottom + 1, pane.scrolledY),
+    );
+  }
+}
+
+const BORDER_WIDTH: Record<Border['style'], number> = {
+  thin: 1,
+  medium: 2,
+  thick: 3,
+  dashed: 1,
+  dotted: 1,
+  double: 3,
+};
+/** Sheets' order: dotted < dashed < solid < double. */
+const BORDER_RANK: Record<Border['style'], number> = {
+  dotted: 1,
+  dashed: 2,
+  thin: 3,
+  medium: 3,
+  thick: 3,
+  double: 4,
+};
+
+/** Relative darkness of a `#rgb`/`#rrggbb` colour (higher is darker), 0 for anything else. */
+function darkness(color: string): number {
+  const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(color)?.[1];
+  if (!hex) return 0;
+  const full = hex.length === 3 ? [...hex].map((c) => c + c).join('') : hex;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
+  return 255 * 10000 - (2126 * r + 7152 * g + 722 * b);
+}
+
+/** Where two cells give the same edge a border: the wider, then the higher style, then the darker. */
+function outranks(a: Border, b: Border): boolean {
+  return (
+    (BORDER_WIDTH[a.style] - BORDER_WIDTH[b.style] ||
+      BORDER_RANK[a.style] - BORDER_RANK[b.style] ||
+      darkness(a.color) - darkness(b.color)) > 0
+  );
+}
+
+/** Explicit cell borders, over the gridlines. Lines of one style are stroked as one path. */
+function paintBorders(input: PaintInput, pane: Pane) {
+  const { ctx, dpr, layout } = input;
+  const px = (cssPx: number) => Math.round(cssPx * dpr);
+  const lineWidth = Math.max(1, Math.round(dpr));
+
+  // Borders by boundary: horizontal ones by row boundary then column, vertical ones the other way.
+  const horizontal = new Map<number, Map<number, Border>>();
+  const vertical = new Map<number, Map<number, Border>>();
+  const put = (lines: typeof horizontal, line: number, index: number, border: Border) => {
+    let row = lines.get(line);
+    if (!row) {
+      row = new Map();
+      lines.set(line, row);
+    }
+    const current = row.get(index);
+    if (!current || outranks(border, current)) row.set(index, border);
+  };
+  // Cells just before the pane can put a border on its first edge.
+  for (let r = Math.max(0, pane.rowStart - 1); r < pane.rowEnd; r++) {
+    if (layout.rows.size(r) === 0) continue;
+    for (let c = Math.max(0, pane.colStart - 1); c < pane.colEnd; c++) {
+      const borders = input.style(r, c)?.borders;
+      if (!borders) continue;
+      // Inside a merged cell only its outline counts.
+      const merge = findMerge(input.merges, r, c);
+      if (borders.top && (!merge || r === merge.top)) put(horizontal, r, c, borders.top);
+      if (borders.bottom && (!merge || r === merge.bottom))
+        put(horizontal, r + 1, c, borders.bottom);
+      if (borders.left && (!merge || c === merge.left)) put(vertical, c, r, borders.left);
+      if (borders.right && (!merge || c === merge.right)) put(vertical, c + 1, r, borders.right);
+    }
+  }
+  if (horizontal.size === 0 && vertical.size === 0) return;
+
+  const paths = new Map<string, { path: Path2D; width: number; dash: number[]; color: string }>();
+  const add = (border: Border, across: boolean, edge: number, from: number, to: number) => {
+    const style = border.style;
+    // Lines are centred on the gridline they replace; a double border is two thin lines.
+    const width =
+      style === 'double' ? lineWidth : Math.max(1, Math.round(BORDER_WIDTH[style] * dpr));
+    const span = style === 'double' ? 3 * lineWidth : width;
+    const start = edge - lineWidth - Math.floor((span - lineWidth) / 2);
+    const offsets = style === 'double' ? [0, 2 * lineWidth] : [0];
+    const dash =
+      style === 'dotted'
+        ? [lineWidth, lineWidth]
+        : style === 'dashed'
+          ? [3 * lineWidth, 2 * lineWidth]
+          : [];
+    const key = `${width}|${dash.join()}|${border.color}`;
+    let entry = paths.get(key);
+    if (!entry) {
+      entry = { path: new Path2D(), width, dash, color: border.color };
+      paths.set(key, entry);
+    }
+    for (const offset of offsets) {
+      const at = start + offset + width / 2;
+      if (across) {
+        entry.path.moveTo(from, at);
+        entry.path.lineTo(to, at);
+      } else {
+        entry.path.moveTo(at, from);
+        entry.path.lineTo(at, to);
+      }
+    }
+  };
+  for (const [line, cells] of horizontal) {
+    const y = px(layout.paneY(line, pane.scrolledY));
+    for (const [col, border] of cells) {
+      const x1 = px(layout.paneX(col, pane.scrolledX)) - lineWidth;
+      add(border, true, y, x1, px(layout.paneX(col + 1, pane.scrolledX)));
+    }
+  }
+  for (const [line, cells] of vertical) {
+    const x = px(layout.paneX(line, pane.scrolledX));
+    for (const [row, border] of cells) {
+      const y1 = px(layout.paneY(row, pane.scrolledY)) - lineWidth;
+      add(border, false, x, y1, px(layout.paneY(row + 1, pane.scrolledY)));
+    }
+  }
+  ctx.save();
+  for (const { path, width, dash, color } of paths.values()) {
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.strokeStyle = color;
+    ctx.stroke(path);
+  }
+  ctx.restore();
+}
+
+/** x for a line of `textWidth` in a region, per alignment (centred text doesn't spill). */
 function textX(align: Alignment, left: number, width: number, textWidth: number): number {
   if (align === 'right') return left + width - CELL_PADDING.right - GRIDLINE - textWidth;
   if (align === 'center') return left + CELL_PADDING.left + (width - CELL_H_INSET - textWidth) / 2;
   return left + CELL_PADDING.left;
 }
 
-/** Baseline for bottom-aligned text; text taller than the region is pushed to the top. */
-function baselineIn(top: number, height: number): number {
-  return top + Math.max(CELL_PADDING.top, height - LINE_HEIGHT - CELL_PADDING.bottom) + BASELINE;
+/**
+ * Text runs for a cell's lines in `region`, aligned per its format: vertically bottom by default,
+ * and pushed to the top when taller than the region (as in Sheets). Clipped to the region when it
+ * doesn't fit.
+ */
+function layoutText(
+  input: PaintInput,
+  runs: TextRun[],
+  align: Alignment,
+  format: CellFormat | undefined,
+  font: string,
+  lines: string[],
+  widths: number[],
+  region: Rect,
+) {
+  const size = fontSizeOf(format);
+  const lineHeight = size * LINE_HEIGHT;
+  const blockHeight = lines.length * lineHeight;
+  const room = region.height - CELL_PADDING.top - CELL_PADDING.bottom;
+  const vertical = format?.verticalAlign ?? 'bottom';
+  const offset =
+    blockHeight > room || vertical === 'top'
+      ? CELL_PADDING.top
+      : vertical === 'middle'
+        ? Math.max(CELL_PADDING.top, Math.floor((region.height - GRIDLINE - blockHeight) / 2))
+        : region.height - blockHeight - CELL_PADDING.bottom;
+  const overflows = Math.max(...widths) > region.width - CELL_H_INSET || blockHeight > room;
+  const clip = overflows
+    ? { x: region.x, y: region.y, width: region.width - GRIDLINE, height: region.height - GRIDLINE }
+    : null;
+  const color = format?.color ?? input.theme.text;
+  lines.forEach((text, i) => {
+    if (!text) return;
+    runs.push({
+      text,
+      x: textX(align, region.x, region.width, widths[i]),
+      y: region.y + offset + i * lineHeight + size * BASELINE,
+      width: widths[i],
+      font,
+      size,
+      color,
+      underline: format?.underline ?? false,
+      strikethrough: format?.strikethrough ?? false,
+      clip,
+    });
+  });
 }
 
 /**
  * Lays out the text of one row. Text that is too wide spills into empty neighbours (left-aligned
- * text to the right, right-aligned to the left) and is clipped at the first non-empty cell.
- * Merged cells are drawn separately (layoutMerge) and, like the cell being edited, block spilling.
+ * text to the right, right-aligned to the left) and is clipped at the first non-empty cell, unless
+ * the cell wraps or clips its text. Merged cells are drawn separately (layoutMerge) and, like the
+ * cell being edited, block spilling.
  */
 function layoutRow(
   input: PaintInput,
@@ -217,7 +447,7 @@ function layoutRow(
   allMerges: readonly CellRange[],
   out: { runs: TextRun[]; hiddenBoundaries: Map<number, Set<number>> },
 ) {
-  const { layout, display, cellMeasurer, editing } = input;
+  const { layout, display, editing } = input;
   const { columns } = layout;
   const rowMerges = allMerges.filter((m) => m.top <= row && m.bottom >= row);
   const merged = (column: number) => rowMerges.some((m) => column >= m.left && column <= m.right);
@@ -240,19 +470,25 @@ function layoutRow(
   const after = nearestNonEmpty(pane.colEnd, 1);
   if (after !== -1) candidates.push(after);
 
-  const baseline = baselineIn(top, height);
-  const clipVertically = height < LINE_HEIGHT + CELL_PADDING.top + CELL_PADDING.bottom;
-
   for (const column of candidates) {
     if (merged(column) || isEditing(column)) continue;
     const cell = display(row, column);
     if (!cell) continue;
 
-    const textWidth = cellMeasurer.width(cell.text);
+    const format = input.style(row, column);
+    const wrap = format?.wrap ?? 'overflow';
+    const font = cellFont(format, input.fontFamily);
+    const lines = textLines(
+      cell.text,
+      font,
+      wrap === 'wrap' ? columns.size(column) - CELL_H_INSET : null,
+    );
+    const widths = lines.map((line) => textWidth(line, font));
+    const widest = Math.max(...widths);
     let start = column;
     let end = column + 1;
     let regionWidth = columns.size(column);
-    while (cell.align !== 'center' && textWidth > regionWidth - CELL_H_INSET) {
+    while (wrap === 'overflow' && cell.align !== 'center' && widest > regionWidth - CELL_H_INSET) {
       const next = cell.align === 'right' ? start - 1 : end;
       if (!inDomain(next) || Math.abs(next - column) > MAX_SPILL_COLUMNS || !isEmpty(next)) break;
       regionWidth += columns.size(next);
@@ -261,15 +497,11 @@ function layoutRow(
     }
 
     const regionLeft = layout.paneX(start, pane.scrolledX);
-    const overflows = textWidth > regionWidth - CELL_H_INSET;
-    out.runs.push({
-      text: cell.text,
-      x: textX(cell.align, regionLeft, regionWidth, textWidth),
-      y: baseline,
-      clip:
-        overflows || clipVertically
-          ? { x: regionLeft, y: top, width: regionWidth - GRIDLINE, height: height - GRIDLINE }
-          : null,
+    layoutText(input, out.runs, cell.align, format, font, lines, widths, {
+      x: regionLeft,
+      y: top,
+      width: regionWidth,
+      height,
     });
 
     if (end - start > 1) {
@@ -294,32 +526,43 @@ function layoutMerge(input: PaintInput, pane: Pane, merge: CellRange, runs: Text
   const top = layout.paneY(merge.top, pane.scrolledY);
   const width = layout.paneX(merge.right + 1, pane.scrolledX) - left;
   const height = layout.paneY(merge.bottom + 1, pane.scrolledY) - top;
-  const textWidth = input.cellMeasurer.width(cell.text);
-  runs.push({
-    text: cell.text,
-    x: textX(cell.align, left, width, textWidth),
-    y: baselineIn(top, height),
-    clip: { x: left, y: top, width: width - GRIDLINE, height: height - GRIDLINE },
+  const format = input.style(merge.top, merge.left);
+  const font = cellFont(format, input.fontFamily);
+  const lines = textLines(cell.text, font, format?.wrap === 'wrap' ? width - CELL_H_INSET : null);
+  const widths = lines.map((line) => textWidth(line, font));
+  layoutText(input, runs, cell.align, format, font, lines, widths, {
+    x: left,
+    y: top,
+    width,
+    height,
   });
 }
 
-function paintText(
-  ctx: CanvasRenderingContext2D,
-  dpr: number,
-  runs: TextRun[],
-  font: string,
-  color: string,
-) {
+/**
+ * Draws the text runs. Unclipped runs are grouped by font and colour so each is set once; each
+ * clipped run needs its own clip (as Sheets batches text).
+ */
+function paintText(ctx: CanvasRenderingContext2D, dpr: number, runs: TextRun[]) {
   if (runs.length === 0) return;
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.font = font;
-  ctx.fillStyle = color;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  // Unclipped runs share one state; each clipped run needs its own clip.
+  const groups = new Map<string, TextRun[]>();
   for (const run of runs) {
-    if (!run.clip) ctx.fillText(run.text, run.x, run.y);
+    if (run.clip) continue;
+    const key = `${run.font}|${run.color}`;
+    const group = groups.get(key);
+    if (group) group.push(run);
+    else groups.set(key, [run]);
+  }
+  for (const group of groups.values()) {
+    ctx.font = group[0].font;
+    ctx.fillStyle = group[0].color;
+    for (const run of group) {
+      ctx.fillText(run.text, run.x, run.y);
+      decorate(ctx, run);
+    }
   }
   for (const run of runs) {
     if (!run.clip) continue;
@@ -327,10 +570,21 @@ function paintText(
     ctx.beginPath();
     ctx.rect(run.clip.x, run.clip.y, run.clip.width, run.clip.height);
     ctx.clip();
+    ctx.font = run.font;
+    ctx.fillStyle = run.color;
     ctx.fillText(run.text, run.x, run.y);
+    decorate(ctx, run);
     ctx.restore();
   }
   ctx.restore();
+}
+
+/** Underline and strikethrough lines, in the text's colour. */
+function decorate(ctx: CanvasRenderingContext2D, run: TextRun) {
+  if (!run.underline && !run.strikethrough) return;
+  const thickness = Math.max(1, run.size / 14);
+  if (run.underline) ctx.fillRect(run.x, run.y + run.size * 0.12, run.width, thickness);
+  if (run.strikethrough) ctx.fillRect(run.x, run.y - run.size * 0.3, run.width, thickness);
 }
 
 /** A run of header labels that scroll together (or stay frozen), and its clip along the axis. */

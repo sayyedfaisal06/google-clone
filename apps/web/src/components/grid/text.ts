@@ -1,40 +1,100 @@
-import { MAX_TEXT_LENGTH, MEASURE_CACHE_SIZE } from './constants.ts';
+import { CELL_FONT_SIZE, MAX_TEXT_LENGTH, MEASURE_CACHE_SIZE } from './constants.ts';
+import type { CellFormat } from './format.ts';
 
-/** Text as the single line a cell shows: line breaks become spaces; tabs become 8 spaces. */
-export function singleLine(text: string): string {
-  return text
-    .slice(0, MAX_TEXT_LENGTH)
-    .replace(/\r\n?|\n/g, ' ')
-    .replace(/\t/g, '        ');
+/** Line height as a multiple of the font size, and the baseline's distance below a line's top (Sheets). */
+export const LINE_HEIGHT = 1.2;
+export const BASELINE = 0.96;
+
+/** Text as a cell shows it: at most MAX_TEXT_LENGTH characters, `\n` line breaks, tabs as 8 spaces. */
+export function cellText(text: string): string {
+  return text.slice(0, MAX_TEXT_LENGTH).replace(/\r\n?/g, '\n').replace(/\t/g, '        ');
 }
 
-/** Measures text in one font, with an LRU cache so scrolling only measures newly visible strings. */
-export class TextMeasurer {
-  readonly #ctx: CanvasRenderingContext2D;
-  readonly #cache = new Map<string, number>();
+/** The CSS font a cell's text is drawn in. */
+export function cellFont(format: CellFormat | undefined, defaultFamily: string): string {
+  const family = format?.fontFamily ? `"${format.fontFamily}", ${defaultFamily}` : defaultFamily;
+  return `${format?.italic ? 'italic ' : ''}${format?.bold ? 700 : 400} ${fontSizeOf(format)}px ${family}`;
+}
 
-  constructor(font: string) {
-    const ctx = document.createElement('canvas').getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D is not supported');
-    ctx.font = font;
-    this.#ctx = ctx;
+export function fontSizeOf(format: CellFormat | undefined): number {
+  return format?.fontSize ?? CELL_FONT_SIZE;
+}
+
+let measureContext: CanvasRenderingContext2D | null | undefined;
+/** Measured widths by font and text, least recently used first. */
+const widths = new Map<string, number>();
+
+/**
+ * Width of `text` in CSS px when drawn in `font`. Cached, so scrolling only measures newly visible
+ * strings. Without a canvas (unit tests) it estimates from the font size.
+ */
+export function textWidth(text: string, font: string): number {
+  const key = `${font}\u0000${text}`;
+  const cached = widths.get(key);
+  if (cached !== undefined) {
+    // Re-insert so the Map's insertion order tracks recency.
+    widths.delete(key);
+    widths.set(key, cached);
+    return cached;
   }
 
-  width(text: string): number {
-    const cached = this.#cache.get(text);
-    if (cached !== undefined) {
-      // Re-insert so the Map's insertion order tracks recency.
-      this.#cache.delete(text);
-      this.#cache.set(text, cached);
-      return cached;
-    }
-
-    const width = this.#ctx.measureText(text).width;
-    if (this.#cache.size >= MEASURE_CACHE_SIZE) {
-      const oldest = this.#cache.keys().next();
-      if (!oldest.done) this.#cache.delete(oldest.value);
-    }
-    this.#cache.set(text, width);
-    return width;
+  if (measureContext === undefined) {
+    measureContext =
+      typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
   }
+  let width: number;
+  if (measureContext) {
+    measureContext.font = font;
+    width = measureContext.measureText(text).width;
+  } else {
+    width = text.length * (Number(/(\d+(?:\.\d+)?)px/.exec(font)?.[1]) || CELL_FONT_SIZE) * 0.55;
+  }
+  if (widths.size >= MEASURE_CACHE_SIZE) {
+    const oldest = widths.keys().next();
+    if (!oldest.done) widths.delete(oldest.value);
+  }
+  widths.set(key, width);
+  return width;
+}
+
+/**
+ * The lines `text` is drawn as: split at line breaks and, given a `width`, wrapped to it at spaces
+ * (a word wider than the line is broken anywhere, as Sheets' "wrap" does).
+ */
+export function textLines(text: string, font: string, width: number | null): string[] {
+  const paragraphs = text.split('\n');
+  if (width === null) return paragraphs;
+  const lines: string[] = [];
+  for (const paragraph of paragraphs) {
+    let line = '';
+    // Each word keeps the spaces after it, so a line can end in spaces without wrapping them.
+    for (const word of paragraph.match(/\S*\s*/g) ?? []) {
+      if (!word) continue;
+      if (textWidth((line + word).trimEnd(), font) <= width) {
+        line += word;
+        continue;
+      }
+      if (line) lines.push(line.trimEnd());
+      line = word;
+      while (line.trimEnd() && textWidth(line.trimEnd(), font) > width) {
+        const fit = longestFit(line, font, width);
+        lines.push(line.slice(0, fit));
+        line = line.slice(fit);
+      }
+    }
+    lines.push(line.trimEnd());
+  }
+  return lines;
+}
+
+/** How many leading characters of `text` fit in `width` (at least one). */
+function longestFit(text: string, font: string, width: number): number {
+  let low = 1;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (textWidth(text.slice(0, mid), font) <= width) low = mid;
+    else high = mid - 1;
+  }
+  return low;
 }
