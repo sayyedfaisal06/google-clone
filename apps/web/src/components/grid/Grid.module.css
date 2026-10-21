@@ -1,0 +1,275 @@
+/* The canvas reads these at mount (see readTheme in grid-view.ts). */
+.grid {
+  --grid-bg: var(--color-bg);
+  --grid-outside-bg: var(--color-bg-subtle);
+  --grid-line: rgb(31 35 40 / 0.13);
+  --grid-text: var(--color-text);
+  --grid-header-bg: var(--color-bg-subtle);
+  --grid-header-text: var(--color-text-muted);
+  --grid-header-line: var(--color-border-strong);
+  --grid-header-selected-bg: var(--color-accent-subtle);
+  --grid-header-selected-text: var(--color-text);
+  --grid-header-full-bg: var(--color-accent);
+  --grid-header-full-text: var(--color-on-accent);
+  --grid-freeze-line: var(--color-border-strong);
+  --grid-selection: var(--color-accent);
+  --grid-selection-fill: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  /* References in a formula being edited: their text and their boxes (REFERENCE_COLORS). */
+  --grid-ref-0: #1967d2;
+  --grid-ref-1: #c5221f;
+  --grid-ref-2: #8430ce;
+  --grid-ref-3: #137333;
+  --grid-ref-4: #b06000;
+  --grid-ref-5: #007b83;
+  --grid-ref-6: #b80672;
+  --grid-font: var(--font-sans);
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--grid-bg);
+}
+
+.canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* Selection boxes, above the canvas; never take pointer input. */
+.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* Clips boxes to one frozen/scrolling quadrant. */
+.pane {
+  position: absolute;
+  overflow: hidden;
+
+  & > div {
+    position: absolute;
+  }
+}
+
+.range {
+  border: 1px solid var(--grid-selection);
+  background: var(--grid-selection-fill);
+}
+
+.active {
+  border: 2px solid var(--grid-selection);
+}
+
+.copy {
+  border: 2px dashed var(--grid-selection);
+}
+
+/* A range referenced by the formula being edited (--ref is its colour). */
+.reference {
+  border: 1px solid var(--ref);
+  background: color-mix(in srgb, var(--ref) 10%, transparent);
+}
+
+.pointing {
+  border: 2px dashed var(--ref);
+}
+
+/* Where a fill-handle drag will fill. */
+.fill {
+  border: 1px dashed var(--color-text-subtle);
+}
+
+.resizeLine {
+  position: absolute;
+  background: var(--grid-selection);
+}
+
+/* Transparent layer on top of the canvas: provides native scrolling and scrollbars. */
+.scroller {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: auto;
+  /* At an edge, don't rubber-band or hand the scroll on to the page. */
+  overscroll-behavior: none;
+  /* Native panning only: no double-tap zoom, so a double tap edits the cell. */
+  touch-action: pan-x pan-y;
+}
+
+/* Handles that take pointer input above the scroll layer (see GridControls). */
+.controls {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.fillHandle,
+.touchHandle {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--grid-selection);
+
+  /* A larger invisible hit area. */
+  &::before {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
+}
+
+.fillHandle {
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--grid-bg);
+  cursor: crosshair;
+}
+
+.touchHandle {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--grid-bg);
+  box-shadow: var(--shadow-sm);
+
+  &::before {
+    inset: -12px;
+  }
+}
+
+/*
+ * Keyboard focus target. While idle it's an invisible 1px box (see CellEditor); while editing
+ * it sits over the cell and grows with its text. Font and line height are set from the canvas.
+ */
+.editor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  white-space: pre;
+  caret-color: transparent;
+  outline: none;
+
+  &[data-editing] {
+    width: auto;
+    height: auto;
+    padding: 2px;
+    border: 2px solid var(--grid-selection);
+    background: var(--grid-bg);
+    color: var(--grid-text);
+    opacity: 1;
+    pointer-events: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    caret-color: auto;
+    box-shadow: var(--shadow-md);
+  }
+}
+
+/* Row-header right-click menu. */
+.menu {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.menuItem {
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-align: left;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--color-bg-muted);
+    outline: none;
+  }
+}
+
+/* Function names offered while a formula is typed. */
+.suggestions {
+  position: absolute;
+  z-index: 5;
+  min-width: 180px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.suggestion {
+  padding: var(--space-1) var(--space-3);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-bg-muted);
+  }
+
+  &[aria-selected='true'] {
+    background: var(--color-accent-subtle);
+  }
+}
+
+/* Coloured references in the editor's text (CellEditor.highlight). */
+::highlight(formula-ref-0) {
+  color: var(--grid-ref-0);
+}
+
+::highlight(formula-ref-1) {
+  color: var(--grid-ref-1);
+}
+
+::highlight(formula-ref-2) {
+  color: var(--grid-ref-2);
+}
+
+::highlight(formula-ref-3) {
+  color: var(--grid-ref-3);
+}
+
+::highlight(formula-ref-4) {
+  color: var(--grid-ref-4);
+}
+
+::highlight(formula-ref-5) {
+  color: var(--grid-ref-5);
+}
+
+::highlight(formula-ref-6) {
+  color: var(--grid-ref-6);
+}
+
+/* Present for screen readers, invisible on screen. */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

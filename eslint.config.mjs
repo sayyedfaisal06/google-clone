@@ -12,8 +12,12 @@ export default defineConfig(
     '**/dist/',
     '**/build/',
     '**/coverage/',
+    '**/test-results/',
+    '**/playwright-report/',
+    '**/blob-report/',
     '**/.next/',
     'docs/',
+    '**/routeTree.gen.ts',
   ]),
   js.configs.recommended,
   tseslint.configs.recommended,
@@ -37,6 +41,13 @@ export default defineConfig(
   {
     files: ['apps/web/**/*.{ts,tsx}'],
     extends: [reactHooks.configs.flat.recommended, reactRefresh.configs.vite],
+  },
+  {
+    // Route files must export a `Route` object; the TanStack Router Vite plugin handles their HMR.
+    files: ['apps/web/src/routes/**/*.tsx'],
+    rules: {
+      'react-refresh/only-export-components': 'off',
+    },
   },
   prettier,
 );

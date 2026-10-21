@@ -16,7 +16,7 @@
   },
   "lint-staged": {
     "*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}": [
-      "eslint --fix",
+      "eslint --fix --no-warn-ignored",
       "prettier --write"
     ],
     "*.{json,jsonc,md,mdx,yml,yaml,css,scss,html}": "prettier --write"

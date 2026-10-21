@@ -1,0 +1,1900 @@
+import { GridMirror } from './a11y.ts';
+import { CellEditor } from './cell-editor.ts';
+import { parseHtmlTable, parseTsv, toHtml, toTsv } from './clipboard.ts';
+import {
+  adjustDecimals,
+  clearEdit,
+  EditBuilder,
+  fillDownTarget,
+  fillEdit,
+  formatEdit,
+  hideRowsEdit,
+  mergeEdit,
+  pasteEdit,
+  unmergeEdit,
+} from './commands.ts';
+import type { PasteSource } from './commands.ts';
+import {
+  CELL_FONT_SIZE,
+  CELL_H_INSET,
+  COLUMN_GROWTH,
+  HEADER_FONT_SIZE,
+  HEADER_HEIGHT,
+  HEADER_WIDTH,
+  MAX_CLIPBOARD_CELLS,
+  MAX_SCROLL_SIZE,
+  MAX_SIZE,
+  MIN_SIZE,
+  REFERENCE_COLORS,
+  RESIZE_HANDLE,
+  ROW_GROWTH,
+} from './constants.ts';
+import { ContextMenu } from './context-menu.ts';
+import type { MenuItem } from './context-menu.ts';
+import { GridControls } from './controls.ts';
+import type { GridCommands, GridController } from './controller.ts';
+import type { CellFormat, FormatType } from './format.ts';
+import {
+  formulaReferences,
+  functionSuggestions,
+  referenceColors,
+  referenceTarget,
+  referenceText,
+} from './formula/editing.ts';
+import type { TextReference } from './formula/editing.ts';
+import { editText, parseInput } from './input.ts';
+import { columnLabel } from './labels.ts';
+import { GridLayout } from './layout.ts';
+import type { Axis, CellInput, Edit, SheetModel } from './model.ts';
+import {
+  clampCell,
+  cycleWithin,
+  dataEdge,
+  dataRegion,
+  DELTAS,
+  moveCell,
+  stepCell,
+} from './navigation.ts';
+import type { Direction, NavContext } from './navigation.ts';
+import { SelectionOverlays } from './overlays.ts';
+import type { OverlayReference } from './overlays.ts';
+import { HIDDEN_MARKER, paintGrid } from './render.ts';
+import {
+  addRange,
+  cellAddress,
+  containsCell,
+  currentRange,
+  expandToMerges,
+  intersects,
+  isSingleCell,
+  movingCorner,
+  rangeOf,
+  rangesEqual,
+  subtractCell,
+  unionRange,
+  withCurrentRange,
+} from './selection.ts';
+import type { CellPosition, CellRange, Selection } from './selection.ts';
+import { FunctionSuggestions } from './suggestions.ts';
+import { TextMeasurer } from './text.ts';
+import type { GridTheme } from './types.ts';
+
+// Platform is decided from the user agent, as Sheets does.
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.userAgent);
+const IS_WINDOWS = navigator.userAgent.includes('Windows');
+
+const ARROWS: Record<string, Direction> = {
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+};
+
+/** Ctrl+Shift+1…6 number formats, as in Sheets (Ctrl on every platform). */
+const FORMAT_SHORTCUTS: Record<string, CellFormat> = {
+  Digit1: { type: 'number' },
+  Digit2: { type: 'time' },
+  Digit3: { type: 'date' },
+  Digit4: { type: 'currency' },
+  Digit5: { type: 'percent' },
+  Digit6: { type: 'scientific' },
+};
+
+/** Most rows/columns one resize or autofit applies to (e.g. with whole columns selected). */
+const MAX_RESIZE_LINES = 10_000;
+/** How far (CSS px) a touch may move and still count as a tap rather than a scroll. */
+const TAP_SLOP = 10;
+
+export interface GridElements {
+  container: HTMLElement;
+  canvas: HTMLCanvasElement;
+  /** Holds the selection overlays. */
+  overlay: HTMLElement;
+  /** Transparent scroll container on top of the canvas; receives pointer input. */
+  scroller: HTMLElement;
+  /** Child of `scroller` sized to the sheet, so the native scrollbars span it. */
+  spacer: HTMLElement;
+  /** Layer above the scroller for the fill handle and touch selection handles. */
+  controls: HTMLElement;
+  /** Focus target and in-cell editor (see CellEditor). */
+  editor: HTMLElement;
+  /** Visually hidden ARIA grid of the visible cells, and a live region for announcements. */
+  mirror: HTMLElement;
+  announcer: HTMLElement;
+}
+
+/** What was last copied or cut, so pasting it back keeps formulas and formats and completes a cut. */
+interface Clip {
+  range: CellRange;
+  inputs: (CellInput | null)[][];
+  formats: (CellFormat | undefined)[][];
+  text: string;
+  cut: boolean;
+  /** Escape hides the dashed border but the clip can still be pasted (as in Sheets). */
+  visible: boolean;
+}
+
+type Drag =
+  | { kind: 'select'; mode: 'cells' | Axis }
+  | {
+      kind: 'resize';
+      axis: Axis;
+      index: number;
+      /** Pointer position along the axis when the drag started. */
+      origin: number;
+      /** Screen position of the row/column's start edge. */
+      edge: number;
+      startSize: number;
+      size: number;
+    }
+  | { kind: 'fill'; source: CellRange; target: CellRange | null }
+  /** Dragging a touch selection handle; `fixed` is the opposite corner. */
+  | { kind: 'handle'; fixed: CellPosition }
+  /** Pointing at cells while typing a formula: their reference is `text[start, end)`. */
+  | { kind: 'reference'; start: number; end: number; anchor: CellPosition };
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+/**
+ * Owns the grid's DOM: paints the canvas, positions the overlays, handles and editor, and handles
+ * scroll, pointer, touch, keyboard and clipboard input against a SheetModel. Repaints at most once
+ * per frame. Also accepts commands from the toolbar (see GridController).
+ */
+export class GridView implements GridCommands {
+  readonly #elements: GridElements;
+  readonly #ctx: CanvasRenderingContext2D;
+  readonly #model: SheetModel;
+  readonly #controller: GridController | null;
+  readonly #theme: GridTheme;
+  readonly #cellFont: string;
+  readonly #headerFont: string;
+  readonly #headerSelectedFont: string;
+  readonly #cellMeasurer: TextMeasurer;
+  readonly #overlays: SelectionOverlays;
+  readonly #controls: GridControls;
+  readonly #editor: CellEditor;
+  readonly #mirror: GridMirror;
+  readonly #menu: ContextMenu;
+  readonly #suggestions: FunctionSuggestions;
+  readonly #resizeObserver: ResizeObserver;
+  readonly #listeners = new AbortController();
+  readonly #unsubscribe: () => void;
+  /** Row/column count when each axis last grew, so it grows once per count. */
+  readonly #grownAt: Record<Axis, number> = { rows: -1, columns: -1 };
+  #selection: Selection;
+  #clip: Clip | null = null;
+  #drag: Drag | null = null;
+  #pointer: Point = { x: 0, y: 0 };
+  /** A touch that may still turn out to be a tap (it selects on release if it barely moved). */
+  #tap: (Point & { pointerId: number }) | null = null;
+  /** Last input was touch: show corner handles instead of the fill handle. */
+  #touchMode = false;
+  /** Column a run of Tab presses started from; Enter returns to it (as in Sheets). */
+  #tabOrigin: number | null = null;
+  /** Cmd/Ctrl+A cycles: data region, whole sheet, back to the original selection. */
+  #selectAllCycle: { original: Selection; stage: 1 | 2 } | null = null;
+  /** References in the formula being edited, with their colours. */
+  #formulaRefs: (TextReference & { color: number })[] = [];
+  /** The reference last put in by clicking a cell, until the formula is typed into. */
+  #pointed: { start: number; end: number } | null = null;
+  /** Escape hid the function suggestions; they stay hidden until the text changes. */
+  #suggestionsDismissed = false;
+  /** The editor's text is being changed by the grid (pointing or a suggestion), not by typing. */
+  #replacing = false;
+  #dpr = 1;
+  #width = 0;
+  #height = 0;
+  #frame = 0;
+  #autoScrollFrame = 0;
+  #dprQuery: MediaQueryList | null = null;
+  /**
+   * Last scroll position, tracked as it changes: by the time destroy() runs, React has already
+   * detached the scroller, which then reports 0.
+   */
+  #scrollPosition = { left: 0, top: 0 };
+
+  constructor(elements: GridElements, model: SheetModel, controller?: GridController) {
+    // Opaque: the compositor doesn't need to blend the canvas with what's behind it.
+    const ctx = elements.canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('Canvas 2D is not supported');
+
+    this.#elements = elements;
+    this.#ctx = ctx;
+    this.#model = model;
+    this.#controller = controller ?? null;
+    this.#theme = readTheme(elements.container);
+    const font = this.#theme.fontFamily;
+    this.#cellFont = `${CELL_FONT_SIZE}px ${font}`;
+    this.#headerFont = `${HEADER_FONT_SIZE}px ${font}`;
+    this.#headerSelectedFont = `600 ${HEADER_FONT_SIZE}px ${font}`;
+    this.#cellMeasurer = new TextMeasurer(this.#cellFont);
+    this.#overlays = new SelectionOverlays(elements.overlay);
+    this.#controls = new GridControls(elements.controls);
+    this.#editor = new CellEditor(elements.editor);
+    this.#mirror = new GridMirror(elements.mirror, elements.announcer);
+    this.#menu = new ContextMenu(elements.container, () => this.focus());
+    this.#suggestions = new FunctionSuggestions(elements.container, elements.editor, (name) =>
+      this.#acceptSuggestion(name),
+    );
+    // The editor shows text in the same font and line height as the canvas.
+    elements.editor.style.font = this.#cellFont;
+    elements.editor.style.lineHeight = '1.2';
+
+    this.#selection = model.viewState?.selection ?? {
+      ranges: [rangeOf({ row: 0, col: 0 })],
+      active: { row: 0, col: 0 },
+      anchor: { row: 0, col: 0 },
+    };
+    this.#syncSpacer();
+    if (model.viewState) {
+      elements.scroller.scrollLeft = model.viewState.scrollLeft;
+      elements.scroller.scrollTop = model.viewState.scrollTop;
+      this.#scrollPosition = { left: model.viewState.scrollLeft, top: model.viewState.scrollTop };
+    }
+
+    const { container, scroller, editor, controls } = elements;
+    const { signal } = this.#listeners;
+    const on = <K extends keyof HTMLElementEventMap>(
+      target: HTMLElement,
+      type: K,
+      listener: (event: HTMLElementEventMap[K]) => void,
+      passive = false,
+    ) => target.addEventListener(type, listener, { signal, passive });
+    on(scroller, 'scroll', this.#onScroll, true);
+    on(scroller, 'mousedown', this.#onMouseDown);
+    on(scroller, 'pointerdown', this.#onPointerDown);
+    on(scroller, 'dblclick', this.#onDoubleClick);
+    on(container, 'pointermove', this.#onPointerMove);
+    on(container, 'pointerup', this.#onPointerUp);
+    on(container, 'pointercancel', this.#onPointerUp);
+    on(container, 'contextmenu', this.#onContextMenu);
+    on(this.#controls.fillHandle, 'pointerdown', this.#onFillHandleDown);
+    on(this.#controls.fillHandle, 'dblclick', this.#onFillHandleDoubleClick);
+    on(this.#controls.startHandle, 'pointerdown', this.#onTouchHandleDown);
+    on(this.#controls.endHandle, 'pointerdown', this.#onTouchHandleDown);
+    on(controls, 'mousedown', (event) => event.preventDefault());
+    on(editor, 'keydown', this.#onKeyDown);
+    on(editor, 'beforeinput', this.#onBeforeInput);
+    on(editor, 'input', this.#onEditorInput);
+    on(editor, 'copy', this.#onCopy);
+    on(editor, 'cut', this.#onCut);
+    on(editor, 'paste', this.#onPaste);
+    on(editor, 'focusout', this.#onFocusOut);
+    document.addEventListener('selectionchange', this.#onSelectionChange, { signal });
+
+    this.#resizeObserver = new ResizeObserver(this.#resize);
+    this.#resizeObserver.observe(scroller);
+    this.#watchDpr();
+    this.#unsubscribe = model.subscribe(this.#onModelChange);
+    this.#controller?.attach(this);
+    this.#updateLabel();
+    if (document.activeElement === document.body) this.focus();
+  }
+
+  destroy() {
+    this.#commitEdit();
+    this.#model.viewState = {
+      selection: this.#selection,
+      scrollLeft: this.#scrollPosition.left,
+      scrollTop: this.#scrollPosition.top,
+    };
+    cancelAnimationFrame(this.#frame);
+    cancelAnimationFrame(this.#autoScrollFrame);
+    this.#listeners.abort();
+    this.#resizeObserver.disconnect();
+    this.#dprQuery?.removeEventListener('change', this.#onDprChange);
+    this.#unsubscribe();
+    this.#menu.close(false);
+    this.#suggestions.destroy();
+    this.#overlays.destroy();
+    this.#controls.destroy();
+    this.#mirror.destroy();
+    this.#controller?.detach(this);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Toolbar commands (GridCommands)
+
+  toolbarState() {
+    const { active } = this.#selection;
+    const range = currentRange(this.#selection);
+    return {
+      format: this.#model.formatAt(active.row, active.col),
+      merged: this.#model.merges.some((merge) => intersects(merge, range)),
+      canMerge: !isSingleCell(range) && !this.#crossesFreeze(range),
+    };
+  }
+
+  setFormat(type: FormatType) {
+    this.#apply(
+      formatEdit(this.#model, this.#selection.ranges, () =>
+        type === 'general' ? undefined : { type },
+      ),
+    );
+  }
+
+  changeDecimals(delta: 1 | -1) {
+    const model = this.#model;
+    this.#apply(
+      formatEdit(model, this.#selection.ranges, (format, row, col) =>
+        adjustDecimals(format, model.getValue(row, col), delta),
+      ),
+    );
+  }
+
+  /** Merges the current range, or unmerges the merged cells in the selection (as Sheets' button). */
+  toggleMerge() {
+    const range = currentRange(this.#selection);
+    if (this.#model.merges.some((merge) => intersects(merge, range))) {
+      this.#apply(unmergeEdit(this.#model, this.#selection.ranges));
+    } else if (!isSingleCell(range) && !this.#crossesFreeze(range)) {
+      this.#apply(mergeEdit(this.#model, range));
+      this.#selectRange(range);
+    }
+  }
+
+  hideRows() {
+    const rows = this.#selectedRows();
+    const visible = this.#model.rowCount - this.#model.hiddenRows.size;
+    if (rows.filter((row) => !this.#model.isRowHidden(row)).length >= visible) return;
+    this.#apply(hideRowsEdit(this.#model, rows, true));
+  }
+
+  /** Unhides hidden rows in the selection, or if there are none, the hidden rows next to it. */
+  unhideRows() {
+    const model = this.#model;
+    const rows = this.#selectedRows();
+    let hidden = rows.filter((row) => model.isRowHidden(row));
+    if (hidden.length === 0) {
+      for (let row = rows[0] - 1; row >= 0 && model.isRowHidden(row); row--) hidden.push(row);
+      for (let row = rows[rows.length - 1] + 1; model.isRowHidden(row); row++) hidden.push(row);
+    }
+    hidden = [...new Set(hidden)];
+    this.#apply(hideRowsEdit(model, hidden, false));
+  }
+
+  focus() {
+    // Don't bring up a touch keyboard just because a cell was tapped.
+    this.#editor.element.inputMode = this.#touchMode && this.#editor.mode === 'idle' ? 'none' : '';
+    this.#editor.element.focus({ preventScroll: true });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Rendering and scrolling
+
+  #onModelChange = () => {
+    this.#syncSpacer();
+    this.#updateLabel();
+    this.#controller?.refresh();
+    this.#scheduleRender();
+  };
+
+  #syncSpacer() {
+    const { spacer } = this.#elements;
+    spacer.style.width = `${Math.min(HEADER_WIDTH + this.#model.columns.total, MAX_SCROLL_SIZE)}px`;
+    spacer.style.height = `${Math.min(HEADER_HEIGHT + this.#model.rows.total, MAX_SCROLL_SIZE)}px`;
+  }
+
+  #onScroll = () => {
+    const { scroller } = this.#elements;
+    this.#scrollPosition = { left: scroller.scrollLeft, top: scroller.scrollTop };
+    this.#scheduleRender();
+  };
+
+  #scheduleRender = () => {
+    if (this.#frame) return;
+    this.#frame = requestAnimationFrame(() => {
+      this.#frame = 0;
+      this.#render();
+    });
+  };
+
+  #resize = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const { canvas, container, scroller } = this.#elements;
+    const width = scroller.clientWidth;
+    const height = scroller.clientHeight;
+
+    this.#dpr = dpr;
+    this.#width = width;
+    this.#height = height;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    canvas.style.width = `${canvas.width / dpr}px`;
+    canvas.style.height = `${canvas.height / dpr}px`;
+
+    // Shift the canvas so its top-left lands on a whole device pixel, keeping 1px lines crisp.
+    const rect = container.getBoundingClientRect();
+    const dx = (Math.round(rect.left * dpr) - rect.left * dpr) / dpr;
+    const dy = (Math.round(rect.top * dpr) - rect.top * dpr) / dpr;
+    canvas.style.transform = `translate(${dx}px, ${dy}px)`;
+
+    // Resizing cleared the canvas, so repaint now rather than show a blank frame.
+    this.#render();
+  };
+
+  #watchDpr() {
+    this.#dprQuery?.removeEventListener('change', this.#onDprChange);
+    this.#dprQuery = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    this.#dprQuery.addEventListener('change', this.#onDprChange);
+  }
+
+  #onDprChange = () => {
+    this.#watchDpr();
+    this.#resize();
+  };
+
+  #render() {
+    if (this.#frame) {
+      cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
+    }
+    if (this.#width === 0 || this.#height === 0) return;
+
+    const layout = this.#layout();
+    const model = this.#model;
+    const drag = this.#drag;
+    paintGrid({
+      ctx: this.#ctx,
+      dpr: this.#dpr,
+      layout,
+      display: this.#display,
+      merges: model.merges,
+      hiddenRows: model.hiddenRows,
+      editing: this.#editor.cell,
+      selection: this.#selection,
+      theme: this.#theme,
+      cellFont: this.#cellFont,
+      headerFont: this.#headerFont,
+      headerSelectedFont: this.#headerSelectedFont,
+      cellMeasurer: this.#cellMeasurer,
+    });
+    this.#overlays.update(layout, {
+      selection: this.#selection,
+      activeRange: this.#activeRange(),
+      copyRange: this.#clip?.visible ? this.#clip.range : null,
+      fillRange: drag?.kind === 'fill' ? drag.target : null,
+      references: this.#overlayReferences(),
+    });
+    this.#controls.update(
+      layout,
+      currentRange(this.#selection),
+      this.#editor.mode !== 'idle' ? 'none' : this.#touchMode ? 'touch' : 'mouse',
+    );
+    if (this.#editor.cell) this.#placeEditor(layout);
+    this.#mirror.scheduleUpdate(() => this.#mirrorSnapshot(layout));
+    this.#growIfNearEnd(layout);
+  }
+
+  #display = (row: number, col: number) => this.#model.getDisplay(row, col);
+
+  #layout(): GridLayout {
+    const model = this.#model;
+    const { scroller } = this.#elements;
+    return new GridLayout(
+      model.rows,
+      model.columns,
+      model.frozenRows,
+      model.frozenColumns,
+      this.#width,
+      this.#height,
+      toContent(
+        scroller.scrollLeft,
+        scroller.scrollWidth - scroller.clientWidth,
+        model.columns.total - (this.#width - HEADER_WIDTH),
+      ),
+      toContent(
+        scroller.scrollTop,
+        scroller.scrollHeight - scroller.clientHeight,
+        model.rows.total - (this.#height - HEADER_HEIGHT),
+      ),
+    );
+  }
+
+  #scrollContentTo(left: number, top: number) {
+    const model = this.#model;
+    const { scroller } = this.#elements;
+    scroller.scrollLeft = toScroll(
+      Math.max(0, left),
+      scroller.scrollWidth - scroller.clientWidth,
+      model.columns.total - (this.#width - HEADER_WIDTH),
+    );
+    scroller.scrollTop = toScroll(
+      Math.max(0, top),
+      scroller.scrollHeight - scroller.clientHeight,
+      model.rows.total - (this.#height - HEADER_HEIGHT),
+    );
+  }
+
+  /** Scrolls the least amount that shows `cell` (cells in frozen rows/columns are always shown). */
+  #scrollIntoView(cell: CellPosition) {
+    const layout = this.#layout();
+    let { scrollLeft, scrollTop } = layout;
+    if (cell.row >= layout.frozenRows) {
+      const start = layout.rows.offset(cell.row) - layout.frozenHeight;
+      const end = layout.rows.offset(cell.row + 1) - layout.frozenHeight;
+      if (start < scrollTop) scrollTop = start;
+      else if (end > scrollTop + layout.viewHeight)
+        scrollTop = Math.min(start, end - layout.viewHeight);
+    }
+    if (cell.col >= layout.frozenColumns) {
+      const start = layout.columns.offset(cell.col) - layout.frozenWidth;
+      const end = layout.columns.offset(cell.col + 1) - layout.frozenWidth;
+      if (start < scrollLeft) scrollLeft = start;
+      else if (end > scrollLeft + layout.viewWidth)
+        scrollLeft = Math.min(start, end - layout.viewWidth);
+    }
+    if (scrollLeft !== layout.scrollLeft || scrollTop !== layout.scrollTop) {
+      this.#scrollContentTo(scrollLeft, scrollTop);
+    }
+  }
+
+  /** Adds rows/columns when scrolling comes within one viewport of the end. */
+  #growIfNearEnd(layout: GridLayout) {
+    const remainingRows =
+      layout.rows.total - layout.frozenHeight - layout.scrollTop - layout.viewHeight;
+    const remainingColumns =
+      layout.columns.total - layout.frozenWidth - layout.scrollLeft - layout.viewWidth;
+    this.#grow('rows', remainingRows < layout.viewHeight, ROW_GROWTH);
+    this.#grow('columns', remainingColumns < layout.viewWidth, COLUMN_GROWTH);
+  }
+
+  #grow(axis: Axis, nearEnd: boolean, by: number) {
+    const count = axis === 'rows' ? this.#model.rowCount : this.#model.columnCount;
+    if (!nearEnd || this.#grownAt[axis] === count) return;
+    this.#grownAt[axis] = count;
+    this.#model.grow(axis, by);
+  }
+
+  #mirrorSnapshot(layout: GridLayout) {
+    const model = this.#model;
+    const [rowStart, rowEnd] = layout.visibleRows();
+    const [colStart, colEnd] = layout.visibleColumns();
+    const span = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => from + i);
+    const ranges = this.#selection.ranges;
+    return {
+      label: model.name,
+      rowCount: model.rowCount,
+      columnCount: model.columnCount,
+      rows: [...span(0, layout.frozenRows), ...span(rowStart, rowEnd)].filter(
+        (row) => !model.isRowHidden(row),
+      ),
+      columns: [...span(0, layout.frozenColumns), ...span(colStart, colEnd)],
+      columnLabel,
+      text: (row: number, col: number) => model.getDisplay(row, col)?.text ?? '',
+      selected: (row: number, col: number) => ranges.some((r) => containsCell(r, { row, col })),
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Selection
+
+  #setSelection(
+    selection: Selection,
+    {
+      scrollTo,
+      keepTabOrigin = false,
+      keepSelectAll = false,
+    }: { scrollTo?: CellPosition; keepTabOrigin?: boolean; keepSelectAll?: boolean } = {},
+  ) {
+    this.#selection = selection;
+    if (!keepTabOrigin) this.#tabOrigin = null;
+    if (!keepSelectAll) this.#selectAllCycle = null;
+    if (scrollTo) this.#scrollIntoView(scrollTo);
+    this.#updateLabel();
+    this.#announceSelection();
+    this.#controller?.refresh();
+    this.#scheduleRender();
+  }
+
+  /** Selects one cell, or the whole merged cell it belongs to. */
+  #selectCell(cell: CellPosition, scroll = true) {
+    const merge = this.#model.mergeAt(cell.row, cell.col);
+    const active = merge ? { row: merge.top, col: merge.left } : cell;
+    this.#setSelection(
+      { ranges: [merge ?? rangeOf(cell)], active, anchor: active },
+      { scrollTo: scroll ? cell : undefined },
+    );
+  }
+
+  #selectRange(range: CellRange) {
+    const corner = { row: range.top, col: range.left };
+    this.#setSelection({ ranges: [range], active: corner, anchor: corner }, { scrollTo: corner });
+  }
+
+  #activeRange(): CellRange {
+    const { active } = this.#selection;
+    return this.#model.mergeAt(active.row, active.col) ?? rangeOf(active);
+  }
+
+  #withMerges(range: CellRange): CellRange {
+    return expandToMerges(range, this.#model.merges);
+  }
+
+  /** Whole rows/columns from `from` to `to`. */
+  #lineRange(axis: Axis, from: number, to: number): CellRange {
+    const model = this.#model;
+    return axis === 'columns'
+      ? { top: 0, bottom: model.rowCount - 1, left: Math.min(from, to), right: Math.max(from, to) }
+      : {
+          left: 0,
+          right: model.columnCount - 1,
+          top: Math.min(from, to),
+          bottom: Math.max(from, to),
+        };
+  }
+
+  #isWholeLines(range: CellRange, axis: Axis): boolean {
+    const model = this.#model;
+    return axis === 'columns'
+      ? range.top === 0 && range.bottom === model.rowCount - 1
+      : range.left === 0 && range.right === model.columnCount - 1;
+  }
+
+  /** Every row covered by the selection, in order. */
+  #selectedRows(): number[] {
+    const rows = new Set<number>();
+    for (const range of this.#selection.ranges) {
+      for (let row = range.top; row <= range.bottom && rows.size < MAX_RESIZE_LINES; row++) {
+        rows.add(row);
+      }
+    }
+    return [...rows].sort((a, b) => a - b);
+  }
+
+  #crossesFreeze(range: CellRange): boolean {
+    const { frozenRows, frozenColumns } = this.#model;
+    return (
+      (frozenRows > 0 && range.top < frozenRows && range.bottom >= frozenRows) ||
+      (frozenColumns > 0 && range.left < frozenColumns && range.right >= frozenColumns)
+    );
+  }
+
+  #navContext(): NavContext {
+    const model = this.#model;
+    return {
+      rowCount: model.rowCount,
+      columnCount: model.columnCount,
+      isEmpty: (row, col) => model.isEmpty(row, col),
+      isHidden: (row) => model.isRowHidden(row),
+      mergeAt: (row, col) => model.mergeAt(row, col),
+    };
+  }
+
+  /** Describes the active cell through the focused editor's label (read when focus arrives). */
+  #updateLabel() {
+    const { active } = this.#selection;
+    const address = cellAddress(active);
+    const value = this.#model.getDisplay(active.row, active.col)?.text;
+    this.#editor.element.setAttribute(
+      'aria-label',
+      this.#editor.mode === 'idle'
+        ? `Cell ${address}${value ? `, ${value}` : ''}`
+        : `Editing cell ${address}`,
+    );
+  }
+
+  /** Tells screen readers what's selected now. */
+  #announceSelection() {
+    const { ranges, active } = this.#selection;
+    const range = currentRange(this.#selection);
+    if (ranges.length === 1 && rangesEqual(range, this.#activeRange())) {
+      const value = this.#model.getDisplay(active.row, active.col)?.text;
+      this.#mirror.announce(`${cellAddress(active)}, ${value || 'empty'}`);
+    } else {
+      const from = cellAddress({ row: range.top, col: range.left });
+      const to = cellAddress({ row: range.bottom, col: range.right });
+      this.#mirror.announce(`${from} to ${to} selected`);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Pointer
+
+  #localPoint(event: MouseEvent): Point {
+    const rect = this.#elements.container.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  /** Inside the grid and not on a scrollbar. */
+  #inClientArea({ x, y }: Point): boolean {
+    const { scroller } = this.#elements;
+    return x >= 0 && y >= 0 && x < scroller.clientWidth && y < scroller.clientHeight;
+  }
+
+  #cellAtClamped(point: Point): CellPosition {
+    const layout = this.#layout();
+    const x = Math.min(Math.max(point.x, HEADER_WIDTH), layout.width - 1);
+    const y = Math.min(Math.max(point.y, HEADER_HEIGHT), layout.height - 1);
+    return { row: layout.rowAt(y), col: layout.columnAt(x) };
+  }
+
+  #onMouseDown = (event: MouseEvent) => {
+    // Keep focus in the editor and stop text selection, but leave the scrollbars working.
+    if (this.#inClientArea(this.#localPoint(event))) event.preventDefault();
+  };
+
+  #onPointerDown = (event: PointerEvent) => {
+    // On a Mac, Ctrl+click is a right-click.
+    if (event.button !== 0 || (IS_MAC && event.ctrlKey)) return;
+    const point = this.#localPoint(event);
+    if (!this.#inClientArea(point)) return;
+
+    this.#touchMode = event.pointerType === 'touch';
+    if (!this.#touchMode && this.#startPointing(point, event)) return;
+    this.focus();
+    this.#menu.close(false);
+    this.#commitEdit();
+    if (this.#touchMode) {
+      // A touch drag scrolls natively; it only selects if it turns out to be a tap.
+      this.#tap = { pointerId: event.pointerId, ...point };
+      this.#scheduleRender();
+      return;
+    }
+
+    const layout = this.#layout();
+    if (this.#unhideAt(layout, point)) return;
+    const resize = this.#resizeTarget(layout, point);
+    if (resize) {
+      const sizes = resize.axis === 'columns' ? layout.columns : layout.rows;
+      const frozen = resize.axis === 'columns' ? layout.frozenColumns : layout.frozenRows;
+      const scrolled = resize.index >= frozen;
+      const edge =
+        resize.axis === 'columns'
+          ? layout.paneX(resize.index, scrolled)
+          : layout.paneY(resize.index, scrolled);
+      const size = sizes.size(resize.index);
+      this.#drag = {
+        kind: 'resize',
+        ...resize,
+        origin: resize.axis === 'columns' ? point.x : point.y,
+        edge,
+        startSize: size,
+        size,
+      };
+      this.#overlays.showResizeLine(resize.axis, edge + size, layout);
+      this.#elements.scroller.setPointerCapture(event.pointerId);
+      return;
+    }
+
+    const mode = this.#selectAt(
+      layout,
+      point,
+      event.shiftKey,
+      IS_MAC ? event.metaKey : event.ctrlKey,
+    );
+    if (mode) {
+      this.#pointer = point;
+      this.#drag = { kind: 'select', mode };
+      this.#elements.scroller.setPointerCapture(event.pointerId);
+    }
+  };
+
+  /** Selects what's under a click or tap. Returns how a drag from there would extend it, if at all. */
+  #selectAt(
+    layout: GridLayout,
+    point: Point,
+    extend: boolean,
+    add: boolean,
+  ): 'cells' | Axis | null {
+    const hit = layout.hitTest(point.x, point.y);
+    const selection = this.#selection;
+    if (hit.area === 'outside') return null;
+    if (hit.area === 'corner') {
+      this.#setSelection({
+        ranges: [this.#lineRange('rows', 0, this.#model.rowCount - 1)],
+        active: selection.active,
+        anchor: { row: 0, col: 0 },
+      });
+      return null;
+    }
+    if (hit.area !== 'cell') {
+      const axis = hit.area === 'column-header' ? 'columns' : 'rows';
+      this.#selectLineByPointer(axis, axis === 'columns' ? hit.col : hit.row, extend, add, layout);
+      return axis;
+    }
+
+    const cell = { row: hit.row, col: hit.col };
+    if (extend) {
+      this.#setSelection(
+        withCurrentRange(selection, this.#withMerges(rangeOf(selection.anchor, cell))),
+      );
+      return 'cells';
+    }
+    if (add) {
+      const index = selection.ranges.findIndex((range) => containsCell(range, cell));
+      if (index >= 0 && (selection.ranges.length > 1 || !isSingleCell(selection.ranges[0]))) {
+        // Cmd/Ctrl+click inside the selection takes that cell out of it (as in Sheets).
+        const ranges = [
+          ...selection.ranges.slice(0, index),
+          ...subtractCell(selection.ranges[index], cell),
+          ...selection.ranges.slice(index + 1),
+        ];
+        if (ranges.length === 0) return null;
+        const last = ranges[ranges.length - 1];
+        const corner = { row: last.top, col: last.left };
+        this.#setSelection({ ranges, active: corner, anchor: corner });
+        return null;
+      }
+      const range = this.#withMerges(rangeOf(cell));
+      const active = { row: range.top, col: range.left };
+      this.#setSelection({ ranges: addRange(selection.ranges, range), active, anchor: active });
+      return 'cells';
+    }
+    this.#selectCell(cell, false);
+    return 'cells';
+  }
+
+  #selectLineByPointer(
+    axis: Axis,
+    index: number,
+    extend: boolean,
+    add: boolean,
+    layout: GridLayout,
+  ) {
+    const selection = this.#selection;
+    if (extend) {
+      const from = axis === 'columns' ? selection.anchor.col : selection.anchor.row;
+      this.#setSelection(withCurrentRange(selection, this.#lineRange(axis, from, index)));
+      return;
+    }
+    // The active cell becomes the first visible cell of the row/column (as in Sheets).
+    const firstRow = layout.frozenRows > 0 ? 0 : layout.visibleRows()[0];
+    const firstCol = layout.frozenColumns > 0 ? 0 : layout.visibleColumns()[0];
+    const range = this.#lineRange(axis, index, index);
+    this.#setSelection({
+      ranges: add ? [...selection.ranges, range] : [range],
+      active: axis === 'columns' ? { row: firstRow, col: index } : { row: index, col: firstCol },
+      anchor: axis === 'columns' ? { row: 0, col: index } : { row: index, col: 0 },
+    });
+  }
+
+  #onPointerMove = (event: PointerEvent) => {
+    const point = this.#localPoint(event);
+    const tap = this.#tap;
+    if (tap && event.pointerId === tap.pointerId) {
+      if (Math.hypot(point.x - tap.x, point.y - tap.y) > TAP_SLOP) this.#tap = null;
+      return;
+    }
+    const drag = this.#drag;
+    if (!drag) {
+      // Over the scroller or its spacer (which covers the sheet), not the editor or handles.
+      if (event.pointerType === 'mouse' && this.#elements.scroller.contains(event.target as Node)) {
+        this.#updateCursor(point);
+      }
+      return;
+    }
+    this.#pointer = point;
+    switch (drag.kind) {
+      case 'resize': {
+        const along = drag.axis === 'columns' ? point.x : point.y;
+        drag.size = Math.min(
+          MAX_SIZE,
+          Math.max(MIN_SIZE, Math.round(drag.startSize + along - drag.origin)),
+        );
+        this.#overlays.showResizeLine(drag.axis, drag.edge + drag.size, this.#layout());
+        return;
+      }
+      case 'fill':
+        drag.target = this.#fillTarget(drag.source, this.#cellAtClamped(point));
+        this.#scheduleRender();
+        break;
+      case 'handle':
+      case 'select':
+        this.#dragSelectTo(point);
+        break;
+      case 'reference':
+        this.#pointAt(this.#cellAtClamped(point));
+        break;
+    }
+    if (!this.#autoScrollFrame && this.#autoScrollDelta(point)) {
+      this.#autoScrollFrame = requestAnimationFrame(this.#autoScroll);
+    }
+  };
+
+  #onPointerUp = (event: PointerEvent) => {
+    const tap = this.#tap;
+    if (tap && event.pointerId === tap.pointerId) {
+      this.#tap = null;
+      if (event.type === 'pointerup') this.#selectAt(this.#layout(), tap, false, false);
+      return;
+    }
+    const drag = this.#drag;
+    if (!drag) return;
+    this.#drag = null;
+    cancelAnimationFrame(this.#autoScrollFrame);
+    this.#autoScrollFrame = 0;
+    const target = event.target as Element;
+    if (target.hasPointerCapture?.(event.pointerId)) target.releasePointerCapture(event.pointerId);
+    if (event.type !== 'pointerup') {
+      this.#overlays.hideResizeLine();
+      this.#scheduleRender();
+      return;
+    }
+
+    if (drag.kind === 'resize') {
+      this.#overlays.hideResizeLine();
+      if (drag.size !== drag.startSize) this.#resizeLines(drag.axis, drag.index, () => drag.size);
+    } else if (drag.kind === 'fill') {
+      if (drag.target) {
+        const toggle = IS_MAC ? event.altKey : event.ctrlKey;
+        this.#apply(fillEdit(this.#model, drag.source, drag.target, toggle));
+        const filled = unionRange(drag.source, drag.target);
+        this.#setSelection({ ...this.#selection, ranges: [filled] });
+      }
+      this.#scheduleRender();
+    }
+  };
+
+  #onDoubleClick = (event: MouseEvent) => {
+    const point = this.#localPoint(event);
+    // Still editing: the clicks pointed at a cell for a formula.
+    if (!this.#inClientArea(point) || this.#editor.mode !== 'idle') return;
+    const layout = this.#layout();
+    const resize = this.#resizeTarget(layout, point);
+    if (resize) {
+      this.#autofit(resize.axis, resize.index);
+      return;
+    }
+    if (layout.hitTest(point.x, point.y).area === 'cell') this.#beginEdit('edit');
+  };
+
+  #onFillHandleDown = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.focus();
+    this.#commitEdit();
+    this.#drag = { kind: 'fill', source: currentRange(this.#selection), target: null };
+    (event.currentTarget as Element).setPointerCapture(event.pointerId);
+  };
+
+  /** Double-click the fill handle: fill down alongside the neighbouring column's data. */
+  #onFillHandleDoubleClick = () => {
+    const source = currentRange(this.#selection);
+    const target = fillDownTarget(this.#model, source);
+    if (!target) return;
+    this.#apply(fillEdit(this.#model, source, target, false));
+    this.#setSelection({ ...this.#selection, ranges: [target] });
+  };
+
+  #onTouchHandleDown = (event: PointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const range = currentRange(this.#selection);
+    const fixed =
+      event.currentTarget === this.#controls.startHandle
+        ? { row: range.bottom, col: range.right }
+        : { row: range.top, col: range.left };
+    this.#drag = { kind: 'handle', fixed };
+    (event.currentTarget as Element).setPointerCapture(event.pointerId);
+  };
+
+  /**
+   * Where a fill-handle drag to `cell` fills: the selection extended along whichever axis the
+   * pointer is further outside it (ties go vertical), or null while inside it (as in Sheets).
+   */
+  #fillTarget(source: CellRange, cell: CellPosition): CellRange | null {
+    const down = cell.row - source.bottom;
+    const up = source.top - cell.row;
+    const right = cell.col - source.right;
+    const left = source.left - cell.col;
+    const vertical = Math.max(down, up, 0);
+    const horizontal = Math.max(right, left, 0);
+    if (vertical === 0 && horizontal === 0) return null;
+    if (vertical >= horizontal) {
+      return down > 0 ? { ...source, bottom: cell.row } : { ...source, top: cell.row };
+    }
+    return right > 0 ? { ...source, right: cell.col } : { ...source, left: cell.col };
+  }
+
+  #updateCursor(point: Point) {
+    const layout = this.#layout();
+    const target = this.#inClientArea(point) ? this.#resizeTarget(layout, point) : null;
+    this.#elements.scroller.style.cursor = this.#unhideBand(layout, point)
+      ? 'pointer'
+      : target
+        ? target.axis === 'columns'
+          ? 'col-resize'
+          : 'row-resize'
+        : '';
+  }
+
+  /** The row/column boundary under a point in the headers, if it's close enough to drag. */
+  #resizeTarget(layout: GridLayout, { x, y }: Point): { axis: Axis; index: number } | null {
+    if (y < HEADER_HEIGHT && x >= HEADER_WIDTH) {
+      const col = layout.columnAt(x);
+      const scrolled = col >= layout.frozenColumns;
+      const index = boundaryAt(
+        x,
+        col,
+        layout.paneX(col, scrolled),
+        layout.paneX(col + 1, scrolled),
+        scrolled ? layout.bodyLeft : HEADER_WIDTH,
+      );
+      return index === null ? null : { axis: 'columns', index };
+    }
+    if (x < HEADER_WIDTH && y >= HEADER_HEIGHT) {
+      const row = layout.rowAt(y);
+      const scrolled = row >= layout.frozenRows;
+      const index = boundaryAt(
+        y,
+        row,
+        layout.paneY(row, scrolled),
+        layout.paneY(row + 1, scrolled),
+        scrolled ? layout.bodyTop : HEADER_HEIGHT,
+      );
+      return index === null ? null : { axis: 'rows', index };
+    }
+    return null;
+  }
+
+  /** The band of hidden rows whose marker (in the row header) is under a point. */
+  #unhideBand(layout: GridLayout, { x, y }: Point): number[] | null {
+    if (x >= HIDDEN_MARKER * 2 + 6 || y < HEADER_HEIGHT) return null;
+    const model = this.#model;
+    const row = layout.rowAt(y);
+    const band: number[] = [];
+    if (layout.rowY(row + 1) - y <= HIDDEN_MARKER + 4) {
+      for (let r = row + 1; model.isRowHidden(r); r++) band.push(r);
+    }
+    if (band.length === 0 && y - layout.rowY(row) <= HIDDEN_MARKER + 4) {
+      for (let r = row - 1; r >= 0 && model.isRowHidden(r); r--) band.push(r);
+    }
+    return band.length > 0 ? band : null;
+  }
+
+  #unhideAt(layout: GridLayout, point: Point): boolean {
+    const band = this.#unhideBand(layout, point);
+    if (band) this.#apply(hideRowsEdit(this.#model, band, false));
+    return band !== null;
+  }
+
+  #dragSelectTo(point: Point) {
+    const drag = this.#drag;
+    if (drag?.kind !== 'select' && drag?.kind !== 'handle') return;
+    const layout = this.#layout();
+    const cell = this.#cellAtClamped(point);
+    const selection = this.#selection;
+    if (drag.kind === 'handle') {
+      const range = this.#withMerges(rangeOf(drag.fixed, cell));
+      this.#setSelection({ ...withCurrentRange(selection, range), anchor: drag.fixed });
+      return;
+    }
+    const range =
+      drag.mode === 'columns'
+        ? this.#lineRange(
+            'columns',
+            selection.anchor.col,
+            layout.columnAt(Math.max(point.x, HEADER_WIDTH)),
+          )
+        : drag.mode === 'rows'
+          ? this.#lineRange(
+              'rows',
+              selection.anchor.row,
+              layout.rowAt(Math.max(point.y, HEADER_HEIGHT)),
+            )
+          : this.#withMerges(rangeOf(selection.anchor, cell));
+    if (!rangesEqual(range, currentRange(selection))) {
+      this.#setSelection(withCurrentRange(selection, range));
+    }
+  }
+
+  /** How far the pointer is past the scrolling area while dragging, or `null` if inside. */
+  #autoScrollDelta(point: Point): Point | null {
+    const drag = this.#drag;
+    if (!drag || drag.kind === 'resize') return null;
+    const mode = drag.kind === 'select' ? drag.mode : 'cells';
+    const layout = this.#layout();
+    let x = 0;
+    let y = 0;
+    if (mode !== 'rows') {
+      if (point.x >= layout.width) x = point.x - layout.width + 1;
+      else if (point.x < layout.bodyLeft && layout.scrollLeft > 0) x = point.x - layout.bodyLeft;
+    }
+    if (mode !== 'columns') {
+      if (point.y >= layout.height) y = point.y - layout.height + 1;
+      else if (point.y < layout.bodyTop && layout.scrollTop > 0) y = point.y - layout.bodyTop;
+    }
+    return x || y ? { x, y } : null;
+  }
+
+  /** While the pointer is past an edge, scroll faster the further past it is. */
+  #autoScroll = () => {
+    this.#autoScrollFrame = 0;
+    const delta = this.#autoScrollDelta(this.#pointer);
+    if (!delta) return;
+    const speed = (distance: number) =>
+      distance === 0
+        ? 0
+        : Math.sign(distance) * Math.min(100, Math.max(2, Math.abs(distance) * 0.4));
+    const layout = this.#layout();
+    this.#scrollContentTo(layout.scrollLeft + speed(delta.x), layout.scrollTop + speed(delta.y));
+    const drag = this.#drag;
+    if (drag?.kind === 'fill') {
+      drag.target = this.#fillTarget(drag.source, this.#cellAtClamped(this.#pointer));
+      this.#scheduleRender();
+    } else if (drag?.kind === 'reference') {
+      this.#pointAt(this.#cellAtClamped(this.#pointer));
+    } else {
+      this.#dragSelectTo(this.#pointer);
+    }
+    this.#autoScrollFrame = requestAnimationFrame(this.#autoScroll);
+  };
+
+  // ---------------------------------------------------------------------------------------------
+  // Context menu (row headers)
+
+  #onContextMenu = (event: MouseEvent) => {
+    const point = this.#localPoint(event);
+    if (point.x >= HEADER_WIDTH || point.y < HEADER_HEIGHT || !this.#inClientArea(point)) return;
+    event.preventDefault();
+    this.#commitEdit();
+    const layout = this.#layout();
+    const row = layout.rowAt(point.y);
+    // Right-clicking a row outside the selected rows selects that row first.
+    const inSelectedRows = this.#selection.ranges.some(
+      (range) => this.#isWholeLines(range, 'rows') && row >= range.top && row <= range.bottom,
+    );
+    if (!inSelectedRows) this.#selectLineByPointer('rows', row, false, false, layout);
+    this.#openRowMenu(point.x, point.y);
+  };
+
+  #openRowMenu(x: number, y: number) {
+    const model = this.#model;
+    const rows = this.#selectedRows();
+    const first = rows[0] + 1;
+    const last = rows[rows.length - 1] + 1;
+    const items: MenuItem[] = [
+      {
+        label: first === last ? `Hide row ${first}` : `Hide rows ${first} – ${last}`,
+        action: () => this.hideRows(),
+      },
+    ];
+    const nearHidden =
+      rows.some((row) => model.isRowHidden(row)) ||
+      model.isRowHidden(first - 2) ||
+      model.isRowHidden(last);
+    if (nearHidden) items.push({ label: 'Unhide rows', action: () => this.unhideRows() });
+    this.#menu.open(x, y, 'Row actions', items);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Keyboard
+
+  #onKeyDown = (event: KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (this.#editor.mode === 'idle') this.#onIdleKey(event);
+    else this.#onEditingKey(event);
+  };
+
+  #onEditingKey(event: KeyboardEvent) {
+    const { key, shiftKey } = event;
+    const plain = !event.altKey && !event.ctrlKey && !event.metaKey;
+    if (this.#suggestions.isOpen && plain) {
+      // The function suggestions take the arrows, Enter/Tab (pick) and Escape (hide).
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        event.preventDefault();
+        this.#suggestions.move(key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if ((key === 'Enter' || key === 'Tab') && !shiftKey) {
+        event.preventDefault();
+        this.#acceptSuggestion(this.#suggestions.selected);
+        return;
+      }
+      if (key === 'Escape') {
+        event.preventDefault();
+        this.#suggestionsDismissed = true;
+        this.#suggestions.hide();
+        return;
+      }
+    }
+    if (key === 'Escape') {
+      event.preventDefault();
+      this.#cancelEdit();
+    } else if (key === 'Enter' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      this.#commitEdit();
+      this.#advance(shiftKey ? 'up' : 'down');
+    } else if (key === 'Tab') {
+      event.preventDefault();
+      this.#commitEdit();
+      this.#advance(shiftKey ? 'left' : 'right');
+    } else if (this.#editor.mode === 'enter' && ARROWS[key]) {
+      // After typing into a cell, arrow keys commit and move (in caret mode they move the caret).
+      event.preventDefault();
+      this.#commitEdit();
+      this.#onIdleKey(event);
+    }
+  }
+
+  #onIdleKey(event: KeyboardEvent) {
+    const { key, code, shiftKey, altKey } = event;
+    const shortcut = IS_MAC ? event.metaKey : event.ctrlKey;
+    // On a Mac both Ctrl and Cmd jump with the arrow keys (as in Sheets).
+    const jump = event.ctrlKey || (IS_MAC && event.metaKey);
+
+    if (event.ctrlKey && shiftKey && !altKey && FORMAT_SHORTCUTS[code]) {
+      event.preventDefault();
+      const format = FORMAT_SHORTCUTS[code];
+      this.#apply(formatEdit(this.#model, this.#selection.ranges, () => format));
+      return;
+    }
+    if (shortcut && code === 'Digit9' && (altKey || shiftKey)) {
+      event.preventDefault();
+      if (altKey) this.hideRows();
+      else this.unhideRows();
+      return;
+    }
+    if (shortcut && !altKey) {
+      switch (key.toLowerCase()) {
+        case 'z':
+          event.preventDefault();
+          if (shiftKey) this.#redo();
+          else this.#undo();
+          return;
+        case 'y':
+          if (!IS_MAC) {
+            event.preventDefault();
+            this.#redo();
+          }
+          return;
+        case 'a':
+          event.preventDefault();
+          this.#selectAll();
+          return;
+      }
+    }
+
+    const direction = ARROWS[key];
+    if (direction) {
+      event.preventDefault();
+      this.#navigate(direction, shiftKey, jump);
+      return;
+    }
+
+    switch (key) {
+      case 'Tab':
+        event.preventDefault();
+        this.#advance(shiftKey ? 'left' : 'right');
+        break;
+      case 'Enter':
+        event.preventDefault();
+        if (!rangesEqual(currentRange(this.#selection), this.#activeRange())) {
+          this.#advance(shiftKey ? 'up' : 'down');
+        } else if (shiftKey) this.#navigate('up', false, false);
+        else this.#beginEdit('edit');
+        break;
+      case 'F2':
+        event.preventDefault();
+        this.#beginEdit('edit');
+        break;
+      case 'Delete':
+      case 'Backspace':
+        event.preventDefault();
+        this.#apply(clearEdit(this.#model, this.#selection.ranges, currentRange(this.#selection)));
+        break;
+      case 'Escape':
+        // Abandons a drag in progress (nothing is filled or resized when it's released).
+        if (this.#drag) {
+          this.#drag = null;
+          cancelAnimationFrame(this.#autoScrollFrame);
+          this.#autoScrollFrame = 0;
+          this.#overlays.hideResizeLine();
+          this.#scheduleRender();
+          break;
+        }
+        // Hides the copy border; what was copied can still be pasted (as in Sheets).
+        if (this.#clip?.visible) {
+          this.#clip.visible = false;
+          this.#scheduleRender();
+        }
+        break;
+      case 'Home':
+      case 'End':
+        event.preventDefault();
+        this.#goToEdge(key === 'Home' ? 'start' : 'end', jump);
+        break;
+      case 'PageUp':
+      case 'PageDown':
+        event.preventDefault();
+        this.#page(key === 'PageDown' ? 1 : -1, altKey, shiftKey);
+        break;
+      case ' ':
+        if (shiftKey && !event.ctrlKey && !event.metaKey) {
+          event.preventDefault();
+          this.#selectWholeLines('rows');
+        } else if (event.ctrlKey && !shiftKey) {
+          event.preventDefault();
+          this.#selectWholeLines('columns');
+        }
+        break;
+      case 'ContextMenu':
+      case 'F10':
+        // The Menu key or Shift+F10 opens the row menu when whole rows are selected.
+        if (key === 'F10' && !shiftKey) break;
+        if (this.#selection.ranges.every((range) => this.#isWholeLines(range, 'rows'))) {
+          event.preventDefault();
+          this.#openRowMenu(4, HEADER_HEIGHT + 4);
+        }
+        break;
+    }
+  }
+
+  /**
+   * Arrow keys: move the active cell (over merged cells, skipping hidden rows), or with Shift
+   * extend the current range; with Ctrl/Cmd, jump to the edge of the data.
+   */
+  #navigate(direction: Direction, extend: boolean, jump: boolean) {
+    const [dRow, dCol] = DELTAS[direction];
+    const ctx = this.#navContext();
+    const selection = this.#selection;
+    if (extend) {
+      const corner = movingCorner(currentRange(selection), selection.anchor);
+      const to = jump ? dataEdge(corner, dRow, dCol, ctx) : stepCell(corner, dRow, dCol, ctx);
+      this.#setSelection(
+        withCurrentRange(selection, this.#withMerges(rangeOf(selection.anchor, to))),
+        { scrollTo: to },
+      );
+      return;
+    }
+    const to = jump
+      ? dataEdge(selection.active, dRow, dCol, ctx)
+      : moveCell(selection.active, dRow, dCol, ctx);
+    this.#selectCell(to);
+  }
+
+  /** Tab/Enter: cycle within a multi-cell range, otherwise move (Enter returns to the Tab start column). */
+  #advance(direction: Direction) {
+    const selection = this.#selection;
+    const range = currentRange(selection);
+    if (!rangesEqual(range, this.#activeRange())) {
+      let active = selection.active;
+      const cells = (range.bottom - range.top + 1) * (range.right - range.left + 1);
+      for (let i = 0; i < cells; i++) {
+        active = cycleWithin(range, active, direction);
+        const merge = this.#model.mergeAt(active.row, active.col);
+        const isAnchor = !merge || (merge.top === active.row && merge.left === active.col);
+        if (!this.#model.isRowHidden(active.row) && isAnchor) break;
+      }
+      this.#setSelection({ ...selection, active }, { scrollTo: active, keepTabOrigin: true });
+      return;
+    }
+    const horizontal = direction === 'left' || direction === 'right';
+    const origin = horizontal ? (this.#tabOrigin ?? selection.active.col) : null;
+    const from =
+      direction === 'down' && this.#tabOrigin !== null
+        ? { row: selection.active.row, col: this.#tabOrigin }
+        : selection.active;
+    const [dRow, dCol] = DELTAS[direction];
+    this.#selectCell(moveCell(from, dRow, dCol, this.#navContext()));
+    this.#tabOrigin = origin;
+  }
+
+  /** Home/End: first unfrozen / last column of the row; with Ctrl/Cmd, first unfrozen / last cell. */
+  #goToEdge(edge: 'start' | 'end', jump: boolean) {
+    const model = this.#model;
+    const { active } = this.#selection;
+    const target = clampCell(
+      edge === 'start'
+        ? { row: jump ? model.frozenRows : active.row, col: model.frozenColumns }
+        : { row: jump ? model.rowCount - 1 : active.row, col: model.columnCount - 1 },
+      this.#navContext(),
+    );
+    this.#selectCell(target);
+  }
+
+  /** PageUp/PageDown (Alt: horizontally): scroll a viewport and move the active cell with it. */
+  #page(direction: 1 | -1, horizontal: boolean, extend: boolean) {
+    const layout = this.#layout();
+    const [start, end] = horizontal ? layout.visibleColumns() : layout.visibleRows();
+    // The last partly visible row/column becomes the first one (as in Sheets).
+    const delta = direction * Math.max(1, end - start - 1);
+    const sizes = horizontal ? layout.columns : layout.rows;
+    const frozen = horizontal ? layout.frozenColumns : layout.frozenRows;
+    const frozenSize = horizontal ? layout.frozenWidth : layout.frozenHeight;
+    const newStart = Math.min(Math.max(start + delta, frozen), sizes.count - 1);
+    const offset = sizes.offset(newStart) - frozenSize;
+    if (horizontal) this.#scrollContentTo(offset, layout.scrollTop);
+    else this.#scrollContentTo(layout.scrollLeft, offset);
+
+    const selection = this.#selection;
+    const ctx = this.#navContext();
+    const from = extend
+      ? movingCorner(currentRange(selection), selection.anchor)
+      : selection.active;
+    const to = clampCell(
+      horizontal
+        ? { row: from.row, col: from.col + delta }
+        : { row: from.row + delta, col: from.col },
+      ctx,
+    );
+    if (extend) {
+      this.#setSelection(
+        withCurrentRange(selection, this.#withMerges(rangeOf(selection.anchor, to))),
+        { scrollTo: to },
+      );
+    } else this.#selectCell(to);
+  }
+
+  /** Cmd/Ctrl+A: the data around the active cell, then the whole sheet, then back to the start. */
+  #selectAll() {
+    const selection = this.#selection;
+    const cycle = this.#selectAllCycle;
+    if (cycle?.stage === 2) {
+      this.#setSelection(cycle.original);
+      return;
+    }
+    const all = this.#lineRange('rows', 0, this.#model.rowCount - 1);
+    const select = (range: CellRange) =>
+      this.#setSelection(
+        { ranges: [range], active: selection.active, anchor: { row: range.top, col: range.left } },
+        { keepSelectAll: true },
+      );
+    if (cycle?.stage === 1) {
+      select(all);
+      this.#selectAllCycle = { original: cycle.original, stage: 2 };
+      return;
+    }
+    const region = dataRegion(selection.active, this.#navContext());
+    const useRegion =
+      !isSingleCell(region) &&
+      !(selection.ranges.length === 1 && rangesEqual(currentRange(selection), region));
+    select(useRegion ? region : all);
+    this.#selectAllCycle = { original: selection, stage: useRegion ? 1 : 2 };
+  }
+
+  /** Shift+Space / Ctrl+Space: whole rows / columns of the current range. */
+  #selectWholeLines(axis: Axis) {
+    const selection = this.#selection;
+    const range = currentRange(selection);
+    const whole =
+      axis === 'rows'
+        ? this.#lineRange('rows', range.top, range.bottom)
+        : this.#lineRange('columns', range.left, range.right);
+    this.#setSelection({
+      ranges: [whole],
+      active: selection.active,
+      anchor: { row: whole.top, col: whole.left },
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Editing
+
+  /** Starts editing as soon as text is typed (including IME composition) into the idle editor. */
+  #onBeforeInput = (event: InputEvent) => {
+    if (this.#editor.mode !== 'idle') return;
+    if (
+      !event.inputType.startsWith('insert') ||
+      event.inputType === 'insertParagraph' ||
+      event.inputType === 'insertLineBreak'
+    ) {
+      event.preventDefault();
+      return;
+    }
+    // The editor is empty while idle, so the typed text replaces the cell.
+    this.#beginEdit('enter');
+  };
+
+  #beginEdit(mode: 'enter' | 'edit') {
+    const cell = this.#selection.active;
+    this.#scrollIntoView(cell);
+    const model = this.#model;
+    this.#editor.begin(
+      mode,
+      cell,
+      mode === 'edit'
+        ? editText(model.getInput(cell.row, cell.col), model.formatAt(cell.row, cell.col))
+        : undefined,
+    );
+    this.#editor.element.inputMode = '';
+    this.#placeEditor(this.#layout());
+    this.#updateFormulaAssist();
+    this.#updateLabel();
+    this.#scheduleRender();
+  }
+
+  #onEditorInput = () => {
+    if (!this.#editor.cell) return;
+    if (!this.#replacing) {
+      this.#pointed = null;
+      this.#suggestionsDismissed = false;
+    }
+    this.#placeEditor(this.#layout());
+    this.#updateFormulaAssist();
+  };
+
+  /**
+   * Positions the editor over the cell being edited (the whole merged cell, if merged). As its
+   * text grows it widens a whole column at a time, up to the grid's right edge, then wraps.
+   */
+  #placeEditor(layout: GridLayout) {
+    const cell = this.#editor.cell;
+    if (!cell) return;
+    const range = this.#model.mergeAt(cell.row, cell.col) ?? rangeOf(cell);
+    const scrolledX = range.left >= layout.frozenColumns;
+    const scrolledY = range.top >= layout.frozenRows;
+    const x = layout.paneX(range.left, scrolledX) - 1;
+    const y = layout.paneY(range.top, scrolledY) - 1;
+    this.#editor.place(
+      x,
+      y,
+      layout.paneX(range.right + 1, scrolledX) - x,
+      layout.paneY(range.bottom + 1, scrolledY) - y,
+      layout.width - x,
+      layout.height - y,
+    );
+    this.#editor.fit((width) => layout.colX(layout.columnAt(x + width - 1) + 1) - x);
+    this.#suggestions.position();
+  }
+
+  #commitEdit() {
+    const { cell } = this.#editor;
+    if (!cell) return;
+    const text = this.#editor.text;
+    this.#endEditor();
+    const model = this.#model;
+    const current = model.formatAt(cell.row, cell.col);
+    const parsed = parseInput(text, current);
+    const builder = new EditBuilder(model);
+    builder.setInput(cell.row, cell.col, parsed.value);
+    // A format detected from the text ($5, 12%, a date) applies unless the cell already has one.
+    if (parsed.format && (!current || current.type === 'general')) {
+      builder.setFormat(cell.row, cell.col, parsed.format);
+    }
+    this.#apply(builder.build({ range: rangeOf(cell) }));
+    this.#updateLabel();
+    this.#scheduleRender();
+  }
+
+  #cancelEdit() {
+    this.#endEditor();
+    this.#updateLabel();
+    this.#scheduleRender();
+  }
+
+  /** Commit when focus moves to something else on the page (not when the window loses focus). */
+  #onFocusOut = (event: FocusEvent) => {
+    if (event.relatedTarget) this.#commitEdit();
+  };
+
+  #endEditor() {
+    this.#editor.end();
+    this.#formulaRefs = [];
+    this.#pointed = null;
+    this.#suggestionsDismissed = false;
+    this.#suggestions.hide();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Formula editing: coloured references, pointing at cells, function suggestions
+
+  /** Colours the references in the formula being edited (text and grid) and updates suggestions. */
+  #updateFormulaAssist() {
+    const refs = formulaReferences(this.#editor.text);
+    const colors = referenceColors(refs, REFERENCE_COLORS);
+    this.#formulaRefs = refs.map((ref, i) => ({ ...ref, color: colors[i] }));
+    this.#editor.highlight(this.#formulaRefs);
+    this.#updateSuggestions();
+    this.#scheduleRender();
+  }
+
+  /** The formula's references to this sheet, as boxes to outline. */
+  #overlayReferences(): OverlayReference[] {
+    if (!this.#editor.cell) return [];
+    const model = this.#model;
+    const sheet = model.name.toLowerCase();
+    const pointed = this.#pointed;
+    return this.#formulaRefs
+      .filter(
+        (ref) =>
+          (!ref.sheet || ref.sheet.toLowerCase() === sheet) && ref.range.top < model.rowCount,
+      )
+      .map((ref) => ({
+        range: {
+          ...ref.range,
+          bottom: Math.min(ref.range.bottom, model.rowCount - 1),
+          right: Math.min(ref.range.right, model.columnCount - 1),
+        },
+        color: ref.color,
+        pointing: pointed?.start === ref.start && pointed.end === ref.end,
+      }));
+  }
+
+  #onSelectionChange = () => {
+    if (this.#editor.mode !== 'idle' && document.activeElement === this.#editor.element) {
+      this.#updateSuggestions();
+    }
+  };
+
+  #updateSuggestions() {
+    const caret = this.#editor.caret;
+    const found =
+      this.#editor.mode !== 'idle' && caret !== null && !this.#suggestionsDismissed
+        ? functionSuggestions(this.#editor.text, caret)
+        : null;
+    if (found) this.#suggestions.show(found.names);
+    else this.#suggestions.hide();
+  }
+
+  /** Replaces the name being typed with `name(` (or just `name`, before an existing bracket). */
+  #acceptSuggestion(name: string | undefined) {
+    const editor = this.#editor;
+    const caret = editor.caret;
+    const found = caret === null ? null : functionSuggestions(editor.text, caret);
+    if (!name || caret === null || !found) return;
+    const bracket = editor.text[caret] === '(';
+    this.#replaceInEditor(found.start, caret, bracket ? name : `${name}(`);
+    if (bracket) editor.setCaret(found.start + name.length + 1);
+  }
+
+  #replaceInEditor(start: number, end: number, text: string) {
+    this.#replacing = true;
+    try {
+      this.#editor.replace(start, end, text);
+    } finally {
+      this.#replacing = false;
+    }
+  }
+
+  /**
+   * While a formula is typed, pressing on a cell puts its reference at the caret, or replaces the
+   * reference there; dragging makes it a range and Shift extends it (as in Sheets). Returns
+   * whether the press was used for that.
+   */
+  #startPointing(point: Point, event: PointerEvent): boolean {
+    const editor = this.#editor;
+    const caret = editor.caret;
+    if (editor.mode === 'idle' || caret === null) return false;
+    const hit = this.#layout().hitTest(point.x, point.y);
+    const target = hit.area === 'cell' ? referenceTarget(editor.text, caret) : null;
+    if (!target) return false;
+    const cell = this.#mergeCorner({ row: hit.row, col: hit.col });
+    const anchor = event.shiftKey && target.anchor ? target.anchor : cell;
+    this.#drag = { kind: 'reference', start: target.start, end: target.end, anchor };
+    this.#pointAt(cell);
+    this.#pointer = point;
+    this.#elements.scroller.setPointerCapture(event.pointerId);
+    return true;
+  }
+
+  /** Points the reference being dragged out at `cell`: that cell, or the range from its anchor. */
+  #pointAt(cell: CellPosition) {
+    const drag = this.#drag;
+    if (drag?.kind !== 'reference' || this.#editor.mode === 'idle') return;
+    const text = referenceText(rangeOf(drag.anchor, this.#mergeCorner(cell)));
+    if (this.#editor.text.slice(drag.start, drag.end) !== text) {
+      this.#replaceInEditor(drag.start, drag.end, text);
+      drag.end = drag.start + text.length;
+    }
+    this.#pointed = { start: drag.start, end: drag.end };
+    this.#scheduleRender();
+  }
+
+  /** The top-left cell of the merged cell `cell` is in, or `cell` itself. */
+  #mergeCorner(cell: CellPosition): CellPosition {
+    const merge = this.#model.mergeAt(cell.row, cell.col);
+    return merge ? { row: merge.top, col: merge.left } : cell;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Edits
+
+  /** Applies an edit (if any). Changing cell contents ends a pending cut, as in Sheets. */
+  #apply(edit: Edit | null) {
+    if (!edit) return;
+    if (edit.cells?.length && this.#clip?.cut) this.#clip = null;
+    this.#model.apply(edit);
+  }
+
+  #undo() {
+    const edit = this.#model.undo();
+    if (edit?.range) this.#selectRange(edit.range);
+  }
+
+  #redo() {
+    const edit = this.#model.redo();
+    if (edit?.range) this.#selectRange(edit.range);
+  }
+
+  /** Rows/columns a resize applies to: every whole selected one, if the dragged one is among them. */
+  #linesToResize(axis: Axis, index: number): number[] {
+    const whole = this.#selection.ranges.filter((range) => this.#isWholeLines(range, axis));
+    const span = (range: CellRange) =>
+      axis === 'columns' ? [range.left, range.right] : [range.top, range.bottom];
+    const selected = whole.some((range) => {
+      const [from, to] = span(range);
+      return index >= from && index <= to;
+    });
+    if (!selected) return [index];
+    const indexes = new Set<number>();
+    for (const range of whole) {
+      const [from, to] = span(range);
+      for (let i = from; i <= to && indexes.size < MAX_RESIZE_LINES; i++) indexes.add(i);
+    }
+    return [...indexes];
+  }
+
+  #resizeLines(axis: Axis, index: number, sizeFor: (index: number) => number | undefined) {
+    const model = this.#model;
+    const changes = this.#linesToResize(axis, index)
+      .map((i) => ({ axis, index: i, before: model.sizeOverride(axis, i), after: sizeFor(i) }))
+      .filter((change) => change.before !== change.after);
+    if (changes.length > 0) model.apply({ sizes: changes });
+  }
+
+  /** Double-click a boundary: fit columns to their widest text; reset rows to the default height. */
+  #autofit(axis: Axis, index: number) {
+    const model = this.#model;
+    this.#resizeLines(axis, index, (i) => {
+      if (axis === 'rows') return undefined;
+      let widest = 0;
+      const column = { top: 0, bottom: model.rowCount - 1, left: i, right: i };
+      for (const [row, col] of model.cellsIn(column)) {
+        const text = model.getDisplay(row, col)?.text;
+        if (text) widest = Math.max(widest, this.#cellMeasurer.width(text));
+      }
+      return widest === 0
+        ? undefined
+        : Math.min(MAX_SIZE, Math.max(MIN_SIZE, Math.ceil(widest + CELL_H_INSET)));
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Clipboard
+
+  #onCopy = (event: ClipboardEvent) => this.#copy(event, false);
+
+  #onCut = (event: ClipboardEvent) => this.#copy(event, true);
+
+  /**
+   * Puts the current range on the clipboard as shown (TSV and an HTML table), and remembers its
+   * formulas and formats for pasting back here. A cut is completed by the next paste.
+   */
+  #copy(event: ClipboardEvent, cut: boolean) {
+    if (this.#editor.mode !== 'idle' || !event.clipboardData) return;
+    const range = currentRange(this.#selection);
+    const cells = (range.bottom - range.top + 1) * (range.right - range.left + 1);
+    if (cells > MAX_CLIPBOARD_CELLS) return;
+    event.preventDefault();
+
+    const model = this.#model;
+    const texts: string[][] = [];
+    const inputs: (CellInput | null)[][] = [];
+    const formats: (CellFormat | undefined)[][] = [];
+    for (let row = range.top; row <= range.bottom; row++) {
+      const rowTexts: string[] = [];
+      const rowInputs: (CellInput | null)[] = [];
+      const rowFormats: (CellFormat | undefined)[] = [];
+      for (let col = range.left; col <= range.right; col++) {
+        rowTexts.push(model.getDisplay(row, col)?.text ?? '');
+        rowInputs.push(model.getInput(row, col));
+        rowFormats.push(model.formatAt(row, col));
+      }
+      texts.push(rowTexts);
+      inputs.push(rowInputs);
+      formats.push(rowFormats);
+    }
+    const text = toTsv(texts, IS_WINDOWS ? '\r\n' : '\n');
+    event.clipboardData.setData('text/plain', text);
+    event.clipboardData.setData('text/html', toHtml(texts));
+    this.#clip = { range, inputs, formats, text, cut, visible: true };
+    this.#scheduleRender();
+  }
+
+  #onPaste = (event: ClipboardEvent) => {
+    if (this.#editor.mode !== 'idle' || !event.clipboardData) return;
+    event.preventDefault();
+    const text = event.clipboardData.getData('text/plain');
+    const clip = this.#clip;
+    let source: PasteSource;
+    if (clip && normalizeNewlines(text) === normalizeNewlines(clip.text)) {
+      // Our own copy: keep formulas (shifted, unless cut) and formats.
+      source = {
+        rows: clip.inputs.length,
+        cols: clip.inputs[0].length,
+        input: (r, c) => clip.inputs[r][c],
+        format: (r, c) => clip.formats[r][c],
+        origin: { row: clip.range.top, col: clip.range.left },
+        cutRange: clip.cut ? clip.range : undefined,
+      };
+    } else {
+      const rows = text
+        ? parseTsv(text)
+        : (parseHtmlTable(event.clipboardData.getData('text/html')) ?? []);
+      if (rows.length === 0) return;
+      const parsed = rows.map((row) => row.map((cell) => parseInput(cell)));
+      source = {
+        rows: parsed.length,
+        cols: Math.max(...parsed.map((row) => row.length)),
+        input: (r, c) => parsed[r][c]?.value ?? null,
+        format: (r, c) => parsed[r][c]?.format,
+        formatsDetected: true,
+      };
+    }
+
+    const { edit, target } = pasteEdit(this.#model, currentRange(this.#selection), source);
+    this.#model.ensureSize(target.bottom + 1, target.right + 1);
+    this.#apply(edit);
+    if (clip?.cut && source.cutRange) this.#clip = null;
+    this.#selectRange(target);
+  };
+}
+
+/** Boundary of the row/column at `pointer`: its far edge, or its near edge if visible (the previous one). */
+function boundaryAt(
+  pointer: number,
+  index: number,
+  start: number,
+  end: number,
+  paneStart: number,
+): number | null {
+  if (Math.abs(end - pointer) <= RESIZE_HANDLE) return index;
+  if (pointer - start < RESIZE_HANDLE && start > paneStart) return index - 1;
+  return null;
+}
+
+/**
+ * Content offset for a scroll position. Clamped because elastic overscroll can report positions
+ * past the edges; mapped proportionally when the spacer is capped below the content size.
+ */
+function toContent(scroll: number, maxScroll: number, maxContent: number): number {
+  const clamped = Math.min(Math.max(scroll, 0), Math.max(maxScroll, 0));
+  if (maxScroll <= 0 || maxContent <= maxScroll) return clamped;
+  return (clamped / maxScroll) * maxContent;
+}
+
+function toScroll(content: number, maxScroll: number, maxContent: number): number {
+  if (maxScroll <= 0 || maxContent <= maxScroll) return content;
+  return (content / maxContent) * maxScroll;
+}
+
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+function readTheme(element: HTMLElement): GridTheme {
+  const style = getComputedStyle(element);
+  const read = (name: string) => style.getPropertyValue(name).trim();
+  return {
+    background: read('--grid-bg'),
+    outsideBackground: read('--grid-outside-bg'),
+    gridLine: read('--grid-line'),
+    text: read('--grid-text'),
+    headerBackground: read('--grid-header-bg'),
+    headerText: read('--grid-header-text'),
+    headerLine: read('--grid-header-line'),
+    headerSelectedBackground: read('--grid-header-selected-bg'),
+    headerSelectedText: read('--grid-header-selected-text'),
+    headerFullBackground: read('--grid-header-full-bg'),
+    headerFullText: read('--grid-header-full-text'),
+    freezeLine: read('--grid-freeze-line'),
+    fontFamily: read('--grid-font'),
+  };
+}

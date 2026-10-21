@@ -1,0 +1,85 @@
+.layout {
+  --sidebar-width: 280px;
+  --header-height: 48px;
+  --toolbar-height: var(--header-height);
+
+  display: grid;
+  grid-template-areas:
+    'sidebar header'
+    'sidebar toolbar'
+    'sidebar main';
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-rows: var(--header-height) var(--toolbar-height) minmax(0, 1fr);
+  /* Fixed to the viewport so the sidebar and header stay put and only the main area scrolls. */
+  height: 100svh;
+  transition: grid-template-columns var(--duration-normal) var(--ease-standard);
+
+  &[data-sidebar='closed'] {
+    grid-template-columns: 0px minmax(0, 1fr);
+  }
+}
+
+/* Clips the panel while the column animates; the panel stays anchored to the right edge,
+   so it slides out to the left instead of squashing its contents. */
+.sidebar {
+  grid-area: sidebar;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+.sidebarPanel {
+  flex: none;
+  width: var(--sidebar-width);
+  overflow-y: auto;
+  background: var(--color-bg-subtle);
+  border-right: 1px solid var(--color-border);
+}
+
+.sidebarHeader {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--header-height);
+  padding-inline: var(--space-3);
+}
+
+.header {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-bg);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.toolbar {
+  grid-area: toolbar;
+}
+
+.main {
+  grid-area: main;
+  overflow: auto;
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+
+  &:hover {
+    background: var(--color-bg-emphasis);
+    color: var(--color-text);
+  }
+}

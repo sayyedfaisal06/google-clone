@@ -1,0 +1,145 @@
+import type { CellPosition } from './selection.ts';
+
+/** `enter`: typing replaced the cell, arrow keys commit. `edit`: caret editing, arrows move the caret. */
+export type EditMode = 'idle' | 'enter' | 'edit';
+
+/** Part of the text shown in colour `color` (see `::highlight(formula-ref-N)` in Grid.module.css). */
+export interface TextHighlight {
+  start: number;
+  end: number;
+  color: number;
+}
+
+const HIGHLIGHT_PREFIX = 'formula-ref-';
+
+/**
+ * The element that holds keyboard focus for the grid. While idle it is an invisible 1px box, so
+ * typing, IME composition and clipboard events all land in a real editable element (as in
+ * Sheets). When editing starts it is moved over the cell.
+ */
+export class CellEditor {
+  readonly element: HTMLElement;
+  mode: EditMode = 'idle';
+  cell: CellPosition | null = null;
+
+  constructor(element: HTMLElement) {
+    this.element = element;
+  }
+
+  /** Starts editing `cell`. With `text`, shows it with the caret at the end. */
+  begin(mode: 'enter' | 'edit', cell: CellPosition, text?: string) {
+    this.mode = mode;
+    this.cell = cell;
+    this.element.toggleAttribute('data-editing', true);
+    if (text === undefined) return;
+    this.element.textContent = text;
+    this.setCaret(text.length);
+  }
+
+  get text(): string {
+    return this.element.textContent ?? '';
+  }
+
+  /** The caret's offset into `text`, or `null` if the page's selection isn't in the editor. */
+  get caret(): number | null {
+    const selection = getSelection();
+    if (!selection?.focusNode || !this.element.contains(selection.focusNode)) return null;
+    const range = document.createRange();
+    range.setStart(this.element, 0);
+    range.setEnd(selection.focusNode, selection.focusOffset);
+    return range.toString().length;
+  }
+
+  setCaret(offset: number) {
+    const [node, nodeOffset] = this.#position(offset);
+    getSelection()?.setBaseAndExtent(node, nodeOffset, node, nodeOffset);
+  }
+
+  /**
+   * Replaces `text[start, end)` with `insert`, leaving the caret after it. Goes through the
+   * browser's editing commands so it fires `input` and Ctrl/Cmd+Z undoes it like typing.
+   */
+  replace(start: number, end: number, insert: string) {
+    const [startNode, startOffset] = this.#position(start);
+    const [endNode, endOffset] = this.#position(end);
+    getSelection()?.setBaseAndExtent(startNode, startOffset, endNode, endOffset);
+    if (document.execCommand('insertText', false, insert)) return;
+    const text = this.text;
+    this.element.textContent = text.slice(0, start) + insert + text.slice(end);
+    this.setCaret(start + insert.length);
+    this.element.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  /**
+   * Colours parts of the text through the CSS Custom Highlight API, which leaves the editable DOM
+   * (and so IME composition and undo) alone. Does nothing where the API isn't supported.
+   */
+  highlight(highlights: readonly TextHighlight[]) {
+    if (typeof CSS === 'undefined' || !CSS.highlights) return;
+    for (const name of [...CSS.highlights.keys()]) {
+      if (name.startsWith(HIGHLIGHT_PREFIX)) CSS.highlights.delete(name);
+    }
+    for (const { start, end, color } of highlights) {
+      const range = document.createRange();
+      range.setStart(...this.#position(start));
+      range.setEnd(...this.#position(end));
+      const name = `${HIGHLIGHT_PREFIX}${color}`;
+      const existing = CSS.highlights.get(name);
+      if (existing) existing.add(range);
+      else CSS.highlights.set(name, new Highlight(range));
+    }
+  }
+
+  /** The DOM position `offset` characters into the text. */
+  #position(offset: number): [Node, number] {
+    const walker = document.createTreeWalker(this.element, NodeFilter.SHOW_TEXT);
+    let remaining = offset;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const { length } = node as Text;
+      if (remaining <= length) return [node, remaining];
+      remaining -= length;
+    }
+    return [this.element, this.element.childNodes.length];
+  }
+
+  /** Positions the editor over a cell; it grows with its text up to `maxWidth` × `maxHeight`. */
+  place(x: number, y: number, width: number, height: number, maxWidth: number, maxHeight: number) {
+    Object.assign(this.element.style, {
+      left: `${x}px`,
+      top: `${y}px`,
+      minWidth: `${width}px`,
+      minHeight: `${height}px`,
+      maxWidth: `${Math.max(width, maxWidth)}px`,
+      maxHeight: `${Math.max(height, maxHeight)}px`,
+    });
+  }
+
+  /**
+   * Sets the width from the width its text needs, rounded up by `snap` (to a column boundary, so
+   * the editor never ends partway through a cell, as in Sheets).
+   */
+  fit(snap: (width: number) => number) {
+    const { style } = this.element;
+    style.removeProperty('width');
+    style.width = `${snap(Math.ceil(this.element.getBoundingClientRect().width))}px`;
+  }
+
+  end() {
+    this.mode = 'idle';
+    this.cell = null;
+    this.element.toggleAttribute('data-editing', false);
+    this.element.textContent = '';
+    this.highlight([]);
+    for (const property of [
+      'left',
+      'top',
+      'width',
+      'min-width',
+      'min-height',
+      'max-width',
+      'max-height',
+    ]) {
+      this.element.style.removeProperty(property);
+    }
+  }
+}
