@@ -1,0 +1,112 @@
+.button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 0 4px 0 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f1f1f;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  cursor: pointer;
+
+  &:hover:not(:disabled),
+  &[aria-expanded='true'] {
+    background: rgb(31 31 31 / 0.08);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
+  }
+
+  &:disabled {
+    color: rgb(31 31 31 / 0.38);
+    cursor: default;
+  }
+
+  /* "General access": the choice in medium weight, lined up with the text under it. */
+  &[data-emphasis] {
+    height: 28px;
+    margin-left: -8px;
+    padding-left: 8px;
+    font-weight: 500;
+  }
+}
+
+.value {
+  white-space: nowrap;
+}
+
+.list {
+  position: fixed;
+  inset: auto;
+  min-width: 180px;
+  margin: 0;
+  padding: 8px 0;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  font-family: var(--font-ui);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 40px;
+  padding: 0 24px 0 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  white-space: nowrap;
+
+  &:hover,
+  &:focus-visible {
+    background: rgb(31 31 31 / 0.08);
+    outline: none;
+  }
+
+  &[aria-selected='true'] {
+    background: #e8f0fe;
+    color: #0b57d0;
+  }
+
+  &[aria-selected='true']:hover,
+  &[aria-selected='true']:focus-visible {
+    background: #d3e3fd;
+  }
+
+  /* Set apart from the options above it. */
+  &[data-divider] {
+    position: relative;
+    margin-top: 17px;
+
+    &::before {
+      content: '';
+      position: absolute;
+      top: -9px;
+      right: 0;
+      left: 0;
+      border-top: 1px solid #e1e3e1;
+    }
+  }
+}
+
+.check {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 20px;
+}

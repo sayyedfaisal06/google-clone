@@ -1,0 +1,53 @@
+.launcher {
+  width: 100%;
+}
+
+.apps {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 24px 16px;
+  border: 1px solid #e1e3e1;
+  border-radius: 16px;
+  background: #fff;
+  color: #1f1f1f;
+  text-align: center;
+  text-decoration: none;
+
+  &:hover {
+    background: #f8fafd;
+    box-shadow: 0 1px 3px rgb(60 64 67 / 0.15);
+  }
+
+  &:focus-visible {
+    outline: 2px solid #0b57d0;
+    outline-offset: 2px;
+  }
+}
+
+.icon {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 8px;
+}
+
+.name {
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.description {
+  color: #444746;
+  font-size: 13px;
+}

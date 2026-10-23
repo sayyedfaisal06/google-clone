@@ -39,12 +39,21 @@ export default defineConfig(
     },
   },
   {
-    files: ['apps/web/**/*.{ts,tsx}'],
+    files: [
+      'apps/spreadsheet/**/*.{ts,tsx}',
+      'apps/doc/**/*.{ts,tsx}',
+      'apps/suite/**/*.{ts,tsx}',
+      'packages/ui/**/*.{ts,tsx}',
+    ],
     extends: [reactHooks.configs.flat.recommended, reactRefresh.configs.vite],
   },
   {
     // Route files must export a `Route` object; the TanStack Router Vite plugin handles their HMR.
-    files: ['apps/web/src/routes/**/*.tsx'],
+    files: [
+      'apps/spreadsheet/src/routes/**/*.tsx',
+      'apps/doc/src/routes/**/*.tsx',
+      'apps/suite/src/routes/**/*.tsx',
+    ],
     rules: {
       'react-refresh/only-export-components': 'off',
     },

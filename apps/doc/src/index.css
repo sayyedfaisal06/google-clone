@@ -1,0 +1,6 @@
+/*
+ * Global styles: the shared tokens and reset (as the spreadsheet app's).
+ * The app is light mode only. There are intentionally no dark-mode overrides.
+ */
+
+@import '@spreedsheet-ai/ui/base.css';

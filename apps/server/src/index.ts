@@ -1,12 +1,10 @@
-import { createApp } from './app.js';
+import { createApp, createServices } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
-import { Hub } from './spreadsheets/hub.js';
-import { SpreadsheetStore } from './spreadsheets/store.js';
 
-const store = new SpreadsheetStore(env.DATABASE_PATH);
-const hub = new Hub();
-const app = createApp(env, { store, hub });
+const services = createServices(env.DATABASE_PATH);
+const { store, hub, documentHub } = services;
+const app = createApp(env, services);
 
 const server = app.listen(env.PORT, env.HOST, (err) => {
   if (err) {
@@ -45,6 +43,7 @@ function shutdown(signal: NodeJS.Signals) {
   });
   // Event streams never go idle on their own.
   hub.closeAll();
+  documentHub.closeAll();
   server.closeIdleConnections();
 }
 

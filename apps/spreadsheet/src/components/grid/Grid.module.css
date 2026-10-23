@@ -1,0 +1,1308 @@
+/* The canvas reads these at mount (see readTheme in grid-view.ts). */
+.grid {
+  --grid-bg: var(--color-bg);
+  --grid-outside-bg: var(--color-bg-subtle);
+  --grid-line: rgb(31 35 40 / 0.13);
+  --grid-text: var(--color-text);
+  --grid-header-bg: var(--color-bg-subtle);
+  --grid-header-text: var(--color-text-muted);
+  --grid-header-line: var(--color-border-strong);
+  --grid-header-selected-bg: var(--color-accent-subtle);
+  --grid-header-selected-text: var(--color-text);
+  --grid-header-full-bg: var(--color-accent);
+  --grid-header-full-text: var(--color-on-accent);
+  --grid-freeze-line: var(--color-border-strong);
+  --grid-selection: var(--color-accent);
+  --grid-selection-fill: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  /* References in a formula being edited: their text and their boxes (REFERENCE_COLORS). */
+  --grid-ref-0: #1967d2;
+  --grid-ref-1: #c5221f;
+  --grid-ref-2: #8430ce;
+  --grid-ref-3: #137333;
+  --grid-ref-4: #b06000;
+  --grid-ref-5: #007b83;
+  --grid-ref-6: #b80672;
+  --grid-font: var(--font-sans);
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--grid-bg);
+}
+
+.canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* Selection boxes, above the canvas; never take pointer input. */
+.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* Clips boxes to one frozen/scrolling quadrant. */
+.pane {
+  position: absolute;
+  overflow: hidden;
+
+  & > div {
+    position: absolute;
+  }
+}
+
+.range {
+  border: 1px solid var(--grid-selection);
+  background: var(--grid-selection-fill);
+}
+
+.active {
+  border: 2px solid var(--grid-selection);
+}
+
+.copy {
+  border: 2px dashed var(--grid-selection);
+}
+
+/* Someone else's active cell and range, in their colour (--ref). */
+.collaborator {
+  border: 2px solid var(--ref);
+}
+
+.collaboratorRange {
+  border: 1px solid var(--ref);
+  background: color-mix(in srgb, var(--ref) 8%, transparent);
+}
+
+/* Their name, on the top-right corner of their active cell. */
+.collaboratorName {
+  position: absolute;
+  right: -2px;
+  bottom: 100%;
+  max-width: 160px;
+  overflow: hidden;
+  padding: 1px 4px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ref);
+  color: #fff;
+  font: 500 11px/14px var(--font-sans);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+
+  &[data-below] {
+    top: 100%;
+    bottom: auto;
+    border-radius: 0 0 2px 2px;
+  }
+}
+
+/* A range referenced by the formula being edited (--ref is its colour). */
+.reference {
+  border: 1px solid var(--ref);
+  background: color-mix(in srgb, var(--ref) 10%, transparent);
+}
+
+.pointing {
+  border: 2px dashed var(--ref);
+}
+
+/* Where dragged cells will land. */
+.move {
+  border: 2px solid var(--color-text-subtle);
+}
+
+/* Where a fill-handle drag will fill. */
+.fill {
+  border: 1px dashed var(--color-text-subtle);
+}
+
+.resizeLine {
+  position: absolute;
+  background: var(--grid-selection);
+}
+
+/* Transparent layer on top of the canvas: provides native scrolling and scrollbars. */
+.scroller {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: auto;
+  /* At an edge, don't rubber-band or hand the scroll on to the page. */
+  overscroll-behavior: none;
+  /* Native panning only: no double-tap zoom, so a double tap edits the cell. */
+  touch-action: pan-x pan-y;
+
+  /* The grid's scrollbars sit on a pale track edged in grey (the thumb is the page's). */
+  &::-webkit-scrollbar-track,
+  &::-webkit-scrollbar-corner {
+    border: 0 solid #e1e3e1;
+    background: #faf9f8;
+  }
+
+  &::-webkit-scrollbar-track:vertical {
+    border-left-width: 1px;
+  }
+
+  &::-webkit-scrollbar-track:horizontal {
+    border-top-width: 1px;
+  }
+
+  &::-webkit-scrollbar-corner {
+    border-width: 1px 0 0 1px;
+  }
+}
+
+/* Handles that take pointer input above the scroll layer (see GridControls). */
+.controls {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.fillHandle,
+.touchHandle {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--grid-selection);
+
+  /* A larger invisible hit area. */
+  &::before {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
+}
+
+.fillHandle {
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--grid-bg);
+  cursor: crosshair;
+}
+
+.touchHandle {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--grid-bg);
+  box-shadow: var(--shadow-sm);
+
+  &::before {
+    inset: -12px;
+  }
+}
+
+/*
+ * Keyboard focus target. While idle it's an invisible 1px box (see CellEditor); while editing
+ * it sits over the cell and grows with its text. Font and line height are set from the canvas.
+ */
+.editor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  white-space: pre;
+  caret-color: transparent;
+  outline: none;
+
+  &[data-editing] {
+    width: auto;
+    height: auto;
+    padding: 2px;
+    border: 2px solid var(--grid-selection);
+    background: var(--grid-bg);
+    color: var(--grid-text);
+    opacity: 1;
+    pointer-events: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    caret-color: auto;
+    box-shadow: var(--shadow-md);
+  }
+}
+
+/* Row-header right-click menu. */
+.menu {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.menuItem {
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-align: left;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--color-bg-muted);
+    outline: none;
+  }
+}
+
+/* The menu under a filter button. */
+.filterMenu {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 240px;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-lg);
+}
+
+.filterButton {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--color-bg-muted);
+  }
+}
+
+.filterSeparator {
+  height: 1px;
+  margin: var(--space-1) 0;
+  background: var(--color-border);
+}
+
+.filterTitle {
+  font-weight: var(--weight-semibold);
+}
+
+.filterSearch {
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.filterActions,
+.filterFooter {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.filterFooter {
+  justify-content: flex-end;
+}
+
+.filterList {
+  display: flex;
+  flex-direction: column;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.filterValue {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-1);
+  white-space: nowrap;
+}
+
+.filterNote {
+  margin: var(--space-1);
+  color: var(--color-text-muted);
+}
+
+.filterOk {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+
+  &:hover,
+  &:focus-visible {
+    background: var(--color-accent-hover);
+  }
+}
+
+/* Function names offered while a formula is typed. */
+.suggestions {
+  position: absolute;
+  z-index: 5;
+  min-width: 180px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.suggestion {
+  padding: var(--space-1) var(--space-3);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-bg-muted);
+  }
+
+  &[aria-selected='true'] {
+    background: var(--color-accent-subtle);
+  }
+}
+
+/* Charts over the cells, clipped to them (not the headers); positioned by ChartLayer. */
+.charts {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.chartsContent {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.chart {
+  position: absolute;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  cursor: move;
+  pointer-events: auto;
+
+  &[data-selected],
+  &:focus-visible {
+    outline: 2px solid var(--color-accent);
+  }
+}
+
+.chartHandle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  display: none;
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--color-accent);
+  background: var(--color-bg);
+  cursor: nwse-resize;
+
+  [data-selected] > & {
+    display: block;
+  }
+}
+
+/* A data-validation dropdown's options. */
+.dropdown {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  max-width: 320px;
+  max-height: 320px;
+  padding: 6px 0;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+  outline: none;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.dropdownSearch {
+  height: 32px;
+  margin: 2px 8px 6px;
+  padding: 0 8px;
+  border: 1px solid #c4c7c5;
+  border-radius: 4px;
+  font: inherit;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+}
+
+.dropdownOptions {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* One option: its chip (or text), and a tick when it's chosen. */
+.dropdownOption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px 4px 16px;
+  cursor: pointer;
+
+  &:hover,
+  &[data-active] {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.dropdownChip {
+  overflow: hidden;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdownText {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdownCheck {
+  display: grid;
+  margin-left: auto;
+  color: #444746;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.dropdownEmpty {
+  padding: 6px 16px;
+  color: #444746;
+}
+
+.dropdownFooter {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  padding: 4px 8px 0;
+  border-top: 1px solid #e1e3e1;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.dropdownEdit {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #444746;
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
+}
+
+/* A short message at the bottom of the grid (e.g. rejected input). */
+.toast {
+  position: absolute;
+  bottom: var(--space-4);
+  left: 50%;
+  z-index: 7;
+  max-width: 80%;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-text);
+  color: var(--color-bg);
+  font-size: var(--text-sm);
+  transform: translateX(-50%);
+  box-shadow: var(--shadow-lg);
+}
+
+/* A cell's note (hover, or Shift+F2 to edit). */
+.note {
+  position: absolute;
+  z-index: 6;
+  width: 220px;
+  min-height: 60px;
+  max-height: 200px;
+  overflow: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  box-shadow: var(--shadow-md);
+}
+
+.noteInput {
+  width: 100%;
+  min-height: 80px;
+  border: 0;
+  resize: vertical;
+  font: inherit;
+  outline: none;
+}
+
+/* The function argument hint under the cell editor. */
+.hint {
+  position: absolute;
+  z-index: 5;
+  max-width: 360px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+}
+
+.hintSyntax {
+  font-family: var(--font-mono);
+}
+
+.hintDescription {
+  margin-top: var(--space-1);
+  color: var(--color-text-muted);
+}
+
+/* Linked text in the cell editor, as the cell draws it (see LINK_COLOR in links.ts). */
+::highlight(cell-link) {
+  color: #1155cc;
+  text-decoration: underline;
+}
+
+/* Coloured references in the editor's text (CellEditor.highlight). */
+::highlight(formula-ref-0) {
+  color: var(--grid-ref-0);
+}
+
+::highlight(formula-ref-1) {
+  color: var(--grid-ref-1);
+}
+
+::highlight(formula-ref-2) {
+  color: var(--grid-ref-2);
+}
+
+::highlight(formula-ref-3) {
+  color: var(--grid-ref-3);
+}
+
+::highlight(formula-ref-4) {
+  color: var(--grid-ref-4);
+}
+
+::highlight(formula-ref-5) {
+  color: var(--grid-ref-5);
+}
+
+::highlight(formula-ref-6) {
+  color: var(--grid-ref-6);
+}
+
+/* Present for screen readers, invisible on screen. */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A cell's comments (Insert > Comment), in a card by the cell. */
+.commentCard {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 280px;
+  max-height: 360px;
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  box-shadow: var(--shadow-lg);
+}
+
+.commentMessages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.commentMessage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.commentHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.commentAvatar {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+}
+
+.commentWho {
+  flex: 1;
+  min-width: 0;
+}
+
+.commentAuthor {
+  overflow: hidden;
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.commentTime {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.commentText {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.commentIcon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--text-md);
+
+  &:hover {
+    background: var(--color-bg-muted);
+    color: var(--color-text);
+  }
+}
+
+.commentInput {
+  min-height: 32px;
+  max-height: 140px;
+  padding: 6px var(--space-2);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  resize: none;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+}
+
+.commentButtons {
+  display: none;
+  justify-content: flex-end;
+  gap: var(--space-2);
+
+  .commentCard[data-composing] & {
+    display: flex;
+  }
+}
+
+.commentPrimary,
+.commentSecondary {
+  height: 32px;
+  padding: 0 var(--space-4);
+  border-radius: 16px;
+  font: inherit;
+  font-weight: var(--weight-medium);
+}
+
+.commentPrimary {
+  border: 0;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+
+  &:hover:not(:disabled) {
+    background: var(--color-accent-hover);
+  }
+
+  &:disabled {
+    background: var(--color-bg-emphasis);
+    color: var(--color-text-disabled);
+  }
+}
+
+.commentSecondary {
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg);
+  color: var(--color-accent);
+
+  &:hover {
+    background: var(--color-bg-muted);
+  }
+}
+
+/* The @ menu: smart chips to insert, in sections (people, files, dates, dropdowns, ratings). */
+.smartChips {
+  position: absolute;
+  z-index: 6;
+  width: 300px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.smartChipsSection {
+  padding: 8px 16px 4px;
+  color: #444746;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.smartChipsOption {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 0 16px;
+  cursor: pointer;
+
+  &[aria-selected='true'] {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.smartChipsIcon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  color: #444746;
+
+  &[data-avatar] {
+    border-radius: 50%;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 500;
+  }
+}
+
+.smartChipsLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.smartChipsDetail {
+  color: #444746;
+  font-size: 12px;
+}
+
+/* A smart chip's card, by the chip when it's pointed at (a person, or a file to open). */
+.chipCard {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f1f1f;
+  font:
+    14px Roboto,
+    var(--font-sans);
+  box-shadow:
+    0 2px 6px 2px rgb(60 64 67 / 0.15),
+    0 1px 2px rgb(60 64 67 / 0.3);
+}
+
+.chipCardAvatar {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 500;
+
+  &[data-file] {
+    border-radius: 8px;
+    background: #e6f4ea;
+    color: #0f9d58;
+  }
+}
+
+.chipCardText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+
+  & > span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+.chipCardTitle {
+  font-weight: 500;
+}
+
+.chipCardDetail {
+  color: #444746;
+  font-size: 12px;
+}
+
+.chipCardButton {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--color-accent);
+  color: #fff;
+  font: 500 14px var(--font-ui);
+}
+
+/* The native date picker opened by a date chip, over its cell. */
+.datePicker {
+  position: absolute;
+  z-index: 6;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/*
+ * Insert > Link, as Sheets' (GM3) link box: a 324px card with 12px corners under the cell; 32px
+ * outlined fields with an icon, a rounded Apply, suggestions, and "Sheets and named ranges".
+ */
+.linkBox {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  width: 324px;
+  height: 348px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #fff;
+  color: #444746;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.linkSearch,
+.linkPlaces {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.linkSearch {
+  padding-top: 16px;
+}
+
+.linkPlaces {
+  padding-top: 8px;
+}
+
+.linkRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+}
+
+.linkField {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  width: 216px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  color: #444746;
+
+  /* The text field, for an empty cell, is over the link's row. */
+  .linkSearch > & {
+    margin: 0 16px 8px;
+  }
+
+  &:focus-within {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+
+  & svg {
+    flex: none;
+  }
+
+  & input {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #1f1f1f;
+    font: inherit;
+    outline: none;
+
+    &::placeholder {
+      color: #444746;
+    }
+  }
+}
+
+.linkApply {
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--color-accent);
+  font: 500 14px var(--font-ui);
+
+  &:hover:not(:disabled) {
+    background: rgb(11 87 208 / 0.08);
+  }
+
+  &:disabled {
+    color: rgb(31 31 31 / 0.38);
+  }
+}
+
+.linkSuggestions {
+  flex: 1;
+  min-height: 0;
+  margin-top: 8px;
+  overflow-y: auto;
+}
+
+/* A sheet, range or address to link to: its icon, title and (addresses) the address under it. */
+.linkSuggestion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: #444746;
+  font: inherit;
+  text-align: left;
+
+  &:hover,
+  &:focus-visible {
+    background: rgb(31 31 31 / 0.08);
+    outline: none;
+  }
+
+  & svg {
+    flex: none;
+  }
+}
+
+.linkSuggestionText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 2px 0;
+
+  & span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+.linkSuggestionDetail {
+  color: #444746;
+}
+
+.linkMore {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  height: 52px;
+  padding: 0 16px;
+  border: 0;
+  border-top: 1px solid #c4c7c5;
+  background: transparent;
+  color: #444746;
+  font: 500 14px var(--font-ui);
+
+  &:hover {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.linkBack {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: 500 14px var(--font-ui);
+  text-align: left;
+}
+
+.linkHeading {
+  padding: 4px 16px;
+  color: #444746;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.linkDivider {
+  height: 1px;
+  margin: 8px 0;
+  background: #c4c7c5;
+}
+
+/* "Select a data range", over the top of the grid while a range to link to is picked. */
+.rangePrompt {
+  position: absolute;
+  top: 12px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 360px;
+  padding: 16px 16px 12px;
+  border-radius: 12px;
+  background: #fff;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.rangePromptTitle {
+  font-size: 16px;
+  cursor: move;
+  touch-action: none;
+}
+
+.rangePromptInput {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  font: inherit;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+}
+
+.rangePromptButtons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.rangePromptCancel,
+.rangePromptOk {
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 18px;
+  font: 500 14px var(--font-ui);
+}
+
+.rangePromptCancel {
+  background: transparent;
+  color: var(--color-accent);
+
+  &:hover {
+    background: rgb(11 87 208 / 0.08);
+  }
+}
+
+.rangePromptOk {
+  background: var(--color-accent);
+  color: #fff;
+}
+
+/* A link's card, as Sheets' link preview: what it links to, then copy, edit and remove. */
+.linkPreview {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 324px;
+  padding: 10px 8px 10px 16px;
+  border-radius: 12px;
+  background: #fff;
+  color: #444746;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.linkPreviewIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  color: #444746;
+}
+
+.linkPreviewFavicon {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+}
+
+.linkPreviewText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.linkPreviewTitle {
+  overflow: hidden;
+  color: var(--color-accent);
+  font-weight: 500;
+  line-height: 20px;
+  text-decoration: none;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.linkPreviewDetail {
+  margin-top: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.linkPreviewButtons {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.linkPreviewButton {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #444746;
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
+}

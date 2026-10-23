@@ -1,0 +1,33 @@
+{
+  "name": "@spreedsheet-ai/ui",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    "./api": "./src/api.ts",
+    "./auth": "./src/auth.ts",
+    "./user": "./src/user.ts",
+    "./Icon": "./src/Icon.tsx",
+    "./icon-paths": "./src/icon-paths.ts",
+    "./AuthPage": "./src/AuthPage.tsx",
+    "./AccountButton": "./src/AccountButton.tsx",
+    "./tokens.css": "./src/tokens.css",
+    "./base.css": "./src/base.css"
+  },
+  "scripts": {
+    "typecheck": "tsc -b"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": "^1.170.45",
+    "axios": "^1.20.0",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tanstack/react-router": "^1.170.45",
+    "@types/react": "^19.3.0",
+    "axios": "^1.20.0",
+    "react": "^19.3.1",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.4"
+  }
+}

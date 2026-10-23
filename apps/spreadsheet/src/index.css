@@ -1,0 +1,50 @@
+/*
+ * Global styles: the shared tokens and reset, then what's this app's own.
+ * The app is light mode only. There are intentionally no dark-mode overrides.
+ */
+
+@import '@spreedsheet-ai/ui/base.css';
+
+/* The app is a fixed-viewport shell, so the page itself should never bounce (macOS/iOS). */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+#root {
+  isolation: isolate;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* File > Print: only the table print.ts builds is printed. */
+[data-print-root] {
+  display: none;
+}
+
+@media print {
+  body > :not([data-print-root]) {
+    display: none !important;
+  }
+
+  [data-print-root] {
+    display: block;
+    font-family: var(--font-sans);
+    font-size: 13px;
+
+    & h1 {
+      margin: 0 0 8px;
+      font-size: 16px;
+    }
+
+    & table {
+      border-collapse: collapse;
+    }
+
+    & td {
+      padding: 2px 3px;
+      border: 1px solid #e0e0e0;
+    }
+  }
+}

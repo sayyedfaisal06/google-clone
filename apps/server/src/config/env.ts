@@ -7,7 +7,7 @@ const envSchema = z.object({
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   CORS_ORIGINS: z
     .string()
-    .default('http://localhost:5173')
+    .default('http://localhost:5175,http://localhost:5174')
     .transform((value) =>
       value
         .split(',')
@@ -28,6 +28,12 @@ const envSchema = z.object({
   API_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(1200),
   /** Max size of spreadsheet API bodies (snapshots can be large). */
   API_BODY_LIMIT: z.string().default('25mb'),
+  /** Sign-up and sign-in attempts per client IP per minute. */
+  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
+  /** Read linked web pages' titles and icons for links' cards (the server visits those pages). */
+  LINK_PREVIEWS: z.stringbool().default(true),
+  /** Link previews per client IP per minute. */
+  LINK_PREVIEW_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(60),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
 });
 

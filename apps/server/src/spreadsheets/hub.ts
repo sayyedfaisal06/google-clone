@@ -4,7 +4,10 @@ import type { Response } from 'express';
 export interface Listener {
   spreadsheetId: string;
   sessionId: string;
+  /** Who it is, as others see them. */
   user: { id: string; name: string };
+  /** Their account's email (to work out their access; not shown to others). */
+  email: string;
   res: Response;
 }
 
@@ -61,6 +64,20 @@ export class Hub {
   ) {
     for (const listener of this.#rooms.get(spreadsheetId) ?? []) {
       if (listener.sessionId !== options.except) send(listener, event, data, options.id);
+    }
+  }
+
+  /**
+   * After a spreadsheet's sharing changed, tells everyone with it open what they may now do; anyone
+   * who may no longer open it is told so, and their stream ends.
+   */
+  accessChanged(spreadsheetId: string, access: (listener: Listener) => string | null) {
+    for (const listener of [...(this.#rooms.get(spreadsheetId) ?? [])]) {
+      const now = access(listener);
+      send(listener, 'access', { access: now });
+      if (now) continue;
+      listener.res.end();
+      this.leave(listener);
     }
   }
 

@@ -1,0 +1,212 @@
+/* The editor, as Docs': white pages on the app's background, painted on canvas (see view.ts). */
+
+/* The ruler over the pages, which scroll under it. */
+.editor {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.scroller {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #f9fbfd;
+}
+
+/*
+ * Docs' ruler (see ruler.ts): a strip as wide as the page, inches from the left margin, shaded
+ * margins, and blue markers for the indents. It's clipped at the sides, as the page scrolls under
+ * it; its tip hangs below it.
+ */
+.ruler {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+  height: 24px;
+  overflow-x: clip;
+  background: #f9fbfd;
+}
+
+.rulerPage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+
+  [data-dragging='true'] > & {
+    cursor: ew-resize;
+  }
+}
+
+.rulerCanvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+}
+
+.rulerMargin,
+.rulerIndent,
+.rulerFirstLine {
+  position: absolute;
+  translate: -50% 0;
+  cursor: ew-resize;
+}
+
+/* A margin's edge: an invisible grip across the ruler. */
+.rulerMargin {
+  top: 0;
+  width: 10px;
+  height: 100%;
+}
+
+/* The left and right indents: triangles pointing down. */
+.rulerIndent {
+  top: 9px;
+  width: 12px;
+  height: 8px;
+  background: var(--color-accent);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+
+/* The first line's indent: a bar over the left indent's triangle. */
+.rulerFirstLine {
+  top: 3px;
+  width: 12px;
+  height: 5px;
+  background: var(--color-accent);
+}
+
+.rulerTip {
+  position: absolute;
+  top: calc(100% + 4px);
+  translate: -50% 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #3c4043;
+  color: #fff;
+  font: 12px/16px var(--font-ui);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* While a marker is dragged, a line down the page shows where text would start or end. */
+.rulerGuide {
+  position: absolute;
+  bottom: 0;
+  z-index: 1;
+  border-left: 1px dashed var(--color-accent);
+  pointer-events: none;
+}
+
+.content {
+  position: relative;
+  cursor: text;
+}
+
+.page {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: #fff;
+  box-shadow: 0 0 0 1px #d3d3d3;
+}
+
+.pageCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Carets go over the pages without taking clicks from them. */
+.overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.caret {
+  position: absolute;
+  width: 2px;
+  margin-left: -1px;
+  background: #000;
+  animation: blink 1.06s steps(1) infinite;
+}
+
+@keyframes blink {
+  50% {
+    visibility: hidden;
+  }
+}
+
+/* Someone else's caret: a bar in their colour with a small square on top, and their name. */
+.remoteCaret {
+  position: absolute;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--person);
+
+  &::before {
+    content: '';
+    position: absolute;
+    top: -3px;
+    left: -2px;
+    width: 6px;
+    height: 6px;
+    background: var(--person);
+  }
+}
+
+.remoteName {
+  position: absolute;
+  bottom: calc(100% + 3px);
+  left: -2px;
+  padding: 1px 6px;
+  border-radius: 4px 4px 4px 0;
+  background: var(--person);
+  color: #fff;
+  font: 500 12px/18px var(--font-ui);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.15s;
+
+  [data-moving='true'] > & {
+    opacity: 1;
+  }
+}
+
+/*
+ * Keys, IME and the clipboard go here (Docs' off-screen text event target). It sits at the caret,
+ * invisible, so an input method's window opens by the caret; while composing, it shows what's
+ * being composed there.
+ */
+.input {
+  position: absolute;
+  z-index: 1;
+  width: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  white-space: pre;
+  resize: none;
+  opacity: 0;
+
+  &[data-composing='true'] {
+    width: auto;
+    min-width: 4px;
+    field-sizing: content;
+    background: #fff;
+    color: #000;
+    caret-color: auto;
+    text-decoration: underline;
+    opacity: 1;
+  }
+}
