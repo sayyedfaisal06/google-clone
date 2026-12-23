@@ -1227,6 +1227,18 @@ function paintSlantedBorders(input: PaintInput, pane: Pane, slants: Slants) {
   }
 }
 
+/** Blue of linked text (as in Sheets), unless it's given a colour of its own. */
+export const LINK_COLOR = '#1155cc';
+
+function textColor(format: CellFormat | undefined, theme: GridTheme): string {
+  return format?.color ?? (format?.link ? LINK_COLOR : theme.text);
+}
+
+/** Linked text is underlined. */
+function underlined(format: CellFormat | undefined): boolean {
+  return format?.underline ?? !!format?.link;
+}
+
 /** x for a line of `textWidth` in a region, per alignment (centred text doesn't spill). */
 function textX(align: Alignment, left: number, width: number, textWidth: number): number {
   if (align === 'right') return left + width - CELL_PADDING.right - GRIDLINE - textWidth;
@@ -1272,7 +1284,7 @@ function layoutText(
   const clip = overflows
     ? { x: region.x, y: region.y, width: region.width - GRIDLINE, height: region.height - GRIDLINE }
     : null;
-  const color = format?.color ?? input.theme.text;
+  const color = textColor(format, input.theme);
   lines.forEach((text, i) => {
     if (!text) return;
     runs.push({
@@ -1283,7 +1295,7 @@ function layoutText(
       font,
       size,
       color,
-      underline: format?.underline ?? false,
+      underline: underlined(format),
       strikethrough: format?.strikethrough ?? false,
       clip,
     });
@@ -1312,8 +1324,8 @@ function layoutRotated(
   const style = {
     font,
     size,
-    color: format.color ?? input.theme.text,
-    underline: format.underline ?? false,
+    color: textColor(format, input.theme),
+    underline: underlined(format),
     strikethrough: format.strikethrough ?? false,
   };
   const place = (width: number, height: number) => {
@@ -1469,8 +1481,8 @@ function layoutSlanted(
       width: widths[i],
       font,
       size,
-      color: format.color ?? input.theme.text,
-      underline: format.underline ?? false,
+      color: textColor(format, input.theme),
+      underline: underlined(format),
       strikethrough: format.strikethrough ?? false,
       clip,
       rotate,

@@ -951,3 +951,346 @@
   opacity: 0;
   pointer-events: none;
 }
+
+/*
+ * Insert > Link, as Sheets' (GM3) link box: a 324px card with 12px corners under the cell; 32px
+ * outlined fields with an icon, a rounded Apply, suggestions, and "Sheets and named ranges".
+ */
+.linkBox {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  width: 324px;
+  height: 348px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #fff;
+  color: #444746;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.linkSearch,
+.linkPlaces {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.linkSearch {
+  padding-top: 16px;
+}
+
+.linkPlaces {
+  padding-top: 8px;
+}
+
+.linkRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+}
+
+.linkField {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  width: 216px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  color: #444746;
+
+  /* The text field, for an empty cell, is over the link's row. */
+  .linkSearch > & {
+    margin: 0 16px 8px;
+  }
+
+  &:focus-within {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+
+  & svg {
+    flex: none;
+  }
+
+  & input {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #1f1f1f;
+    font: inherit;
+    outline: none;
+
+    &::placeholder {
+      color: #444746;
+    }
+  }
+}
+
+.linkApply {
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--color-accent);
+  font: 500 14px var(--font-ui);
+
+  &:hover:not(:disabled) {
+    background: rgb(11 87 208 / 0.08);
+  }
+
+  &:disabled {
+    color: rgb(31 31 31 / 0.38);
+  }
+}
+
+.linkSuggestions {
+  flex: 1;
+  min-height: 0;
+  margin-top: 8px;
+  overflow-y: auto;
+}
+
+/* A sheet, range or address to link to: its icon, title and (addresses) the address under it. */
+.linkSuggestion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: #444746;
+  font: inherit;
+  text-align: left;
+
+  &:hover,
+  &:focus-visible {
+    background: rgb(31 31 31 / 0.08);
+    outline: none;
+  }
+
+  & svg {
+    flex: none;
+  }
+}
+
+.linkSuggestionText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 2px 0;
+
+  & span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+.linkSuggestionDetail {
+  color: #444746;
+}
+
+.linkMore {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  height: 52px;
+  padding: 0 16px;
+  border: 0;
+  border-top: 1px solid #c4c7c5;
+  background: transparent;
+  color: #444746;
+  font: 500 14px var(--font-ui);
+
+  &:hover {
+    background: rgb(31 31 31 / 0.08);
+  }
+}
+
+.linkBack {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: #1f1f1f;
+  font: 500 14px var(--font-ui);
+  text-align: left;
+}
+
+.linkHeading {
+  padding: 4px 16px;
+  color: #444746;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.linkDivider {
+  height: 1px;
+  margin: 8px 0;
+  background: #c4c7c5;
+}
+
+/* "Select a data range", over the top of the grid while a range to link to is picked. */
+.rangePrompt {
+  position: absolute;
+  top: 12px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 360px;
+  padding: 16px 16px 12px;
+  border-radius: 12px;
+  background: #fff;
+  color: #1f1f1f;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.rangePromptTitle {
+  font-size: 16px;
+  cursor: move;
+  touch-action: none;
+}
+
+.rangePromptInput {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  font: inherit;
+
+  &:focus {
+    border-color: var(--color-accent);
+    outline: 1px solid var(--color-accent);
+  }
+}
+
+.rangePromptButtons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.rangePromptCancel,
+.rangePromptOk {
+  height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 18px;
+  font: 500 14px var(--font-ui);
+}
+
+.rangePromptCancel {
+  background: transparent;
+  color: var(--color-accent);
+
+  &:hover {
+    background: rgb(11 87 208 / 0.08);
+  }
+}
+
+.rangePromptOk {
+  background: var(--color-accent);
+  color: #fff;
+}
+
+/* A link's card, as Sheets' link preview: what it links to, then copy, edit and remove. */
+.linkPreview {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 324px;
+  padding: 10px 8px 10px 16px;
+  border-radius: 12px;
+  background: #fff;
+  color: #444746;
+  font: 14px var(--font-ui);
+  box-shadow:
+    0 1px 3px 1px rgb(0 0 0 / 0.15),
+    0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.linkPreviewIcon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  color: #444746;
+}
+
+.linkPreviewText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.linkPreviewTitle {
+  overflow: hidden;
+  color: var(--color-accent);
+  font-weight: 500;
+  line-height: 20px;
+  text-decoration: none;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.linkPreviewDetail {
+  margin-top: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.linkPreviewButtons {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.linkPreviewButton {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #444746;
+
+  &:hover {
+    background: rgb(68 71 70 / 0.08);
+  }
+}

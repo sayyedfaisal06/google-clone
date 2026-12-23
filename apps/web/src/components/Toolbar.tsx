@@ -577,6 +577,7 @@ export function Toolbar({ className }: ToolbarProps) {
       key: 'insert',
       content: (
         <>
+          {button('link', `Insert link (${MOD}K)`, () => controller.insertLink())}
           {button('add_comment', `Insert comment (${MOD}${IS_MAC ? '⌥' : 'Alt+'}M)`, () =>
             controller.insertComment(),
           )}

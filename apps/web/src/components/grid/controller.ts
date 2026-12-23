@@ -134,6 +134,11 @@ export interface GridCommands {
   editNote(): void;
   deleteNote(): void;
   insertComment(): void;
+  /**
+   * Insert > Link (Ctrl+K): the link box under the active cell, to link it to a web page or a place
+   * in the spreadsheet.
+   */
+  insertLink(): void;
   /** Insert > Smart chips: starts a smart chip in the active cell (the @ menu, at a section). */
   startSmartChip(section: SmartChipSection | null): void;
   paintFormat(): void;
@@ -342,6 +347,10 @@ export class GridController {
   /** Insert > Comment: opens the active cell's comments to write one. */
   insertComment() {
     this.#grid?.insertComment();
+  }
+
+  insertLink() {
+    this.#grid?.insertLink();
   }
 
   /** Where smart chips find people and files (set by the page). */

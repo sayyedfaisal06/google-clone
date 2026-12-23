@@ -83,6 +83,11 @@ export interface CellFormat {
   rotation?: TextRotation;
   /** The cell's value is shown as this smart chip. */
   chip?: SmartChip;
+  /**
+   * The cell links here: a web address, or `#gid=…` (and `&range=…`) for a place in this
+   * spreadsheet. Its text is drawn as a link.
+   */
+  link?: string;
   borders?: CellBorders;
 }
 
